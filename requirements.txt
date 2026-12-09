@@ -3,3 +3,4 @@ google-genai
 pymupdf
 python-docx
 psycopg[binary]
+python-dotenv
