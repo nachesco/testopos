@@ -1,0 +1,12 @@
+.env
+.env.*
+__pycache__/
+*.py[cod]
+*.pyc
+data/*.db
+data/*.sqlite*
+*.db
+*.sqlite*
+.streamlit/secrets.toml
+.venv/
+venv/
