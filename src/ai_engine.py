@@ -60,33 +60,107 @@ def _es_parecido(enun_a: str, enun_b: str, umbral: float = 0.78) -> bool:
     return jaccard >= umbral or (min_len >= 5 and overlap >= 0.88)
 
 
+def _separar_documentos_tema(texto_tema: str) -> List[tuple]:
+    """Separa el texto del tema por marcadores '=== ARCHIVO: ... ===' si existen."""
+    limpio = (texto_tema or "").strip()
+    if not limpio:
+        return []
+
+    patron = re.compile(r"^=== ARCHIVO:\s*(.+?)\s*===$", re.MULTILINE)
+    matches = list(patron.finditer(limpio))
+    if not matches:
+        return [("temario", limpio)]
+
+    documentos: List[tuple] = []
+    for idx, m in enumerate(matches):
+        nombre = m.group(1).strip() or f"documento_{idx + 1}"
+        inicio_cuerpo = m.end()
+        fin_cuerpo = matches[idx + 1].start() if idx + 1 < len(matches) else len(limpio)
+        cuerpo = limpio[inicio_cuerpo:fin_cuerpo].strip()
+        if cuerpo:
+            documentos.append((nombre, cuerpo))
+
+    return documentos if documentos else [("temario", limpio)]
+
+
+def _muestrear_documento_rotatorio(
+    nombre: str,
+    contenido: str,
+    presupuesto_chars: int,
+    semilla_offset: int = 0,
+) -> str:
+    """Extrae un fragmento de un documento evitando quedarse solo en el principio si es largo."""
+    cuerpo = (contenido or "").strip()
+    if presupuesto_chars <= 0 or not cuerpo:
+        return ""
+
+    encabezado = f"=== ARCHIVO: {nombre} ===\n"
+    disp = max(500, presupuesto_chars - len(encabezado))
+
+    if len(cuerpo) <= disp:
+        return f"{encabezado}{cuerpo}"
+
+    intro_len = min(int(disp * 0.15), 4000)
+    cuerpo_rot = cuerpo[intro_len:]
+    ventana_len = max(500, disp - intro_len)
+
+    if len(cuerpo_rot) <= ventana_len:
+        return f"{encabezado}{cuerpo[:disp]}"
+
+    num_tramos = max(1, (len(cuerpo_rot) + ventana_len - 1) // ventana_len)
+    idx_tramo = abs(int(semilla_offset)) % num_tramos
+    inicio = idx_tramo * ventana_len
+    if inicio + ventana_len > len(cuerpo_rot):
+        inicio = max(0, len(cuerpo_rot) - ventana_len)
+
+    trozo = cuerpo_rot[inicio : inicio + ventana_len]
+    prefijo_intro = (
+        (cuerpo[:intro_len] + "\n\n[... SALTO AL TRAMO SELECCIONADO ...]\n\n")
+        if intro_len > 0
+        else ""
+    )
+    return f"{encabezado}{prefijo_intro}{trozo}"
+
+
 def _seleccionar_fragmento_temario(
     texto_tema: str,
     max_chars: int = 45000,
     semilla_offset: int = 0,
 ) -> str:
-    """Selecciona un fragmento representativo del temario rotando ventanas si es extenso."""
+    """Reparte el presupuesto de texto entre todos los documentos del tema y rota secciones."""
     limpio = (texto_tema or "").strip()
     if len(limpio) <= max_chars:
         return limpio
 
-    cabecera_len = min(8000, max_chars // 5)
-    cuerpo_len = max_chars - cabecera_len
-    cabecera = limpio[:cabecera_len]
-    resto = limpio[cabecera_len:]
+    docs = _separar_documentos_tema(limpio)
+    if len(docs) <= 1:
+        _, unico = docs[0] if docs else ("temario", limpio)
+        return _muestrear_documento_rotatorio(
+            "temario",
+            unico,
+            presupuesto_chars=max_chars,
+            semilla_offset=semilla_offset,
+        )
 
-    if len(resto) <= cuerpo_len:
-        return limpio
+    n_docs = len(docs)
+    base_cupo = max_chars // n_docs
+    resto_cupo = max_chars % n_docs
+    rotacion_docs = abs(int(semilla_offset)) % n_docs
+    fragmentos: List[str] = []
 
-    paso = max(cuerpo_len // 2, 4000)
-    num_ventanas = max(1, (len(resto) - cuerpo_len) // paso + 1)
-    idx_ventana = abs(int(semilla_offset)) % num_ventanas
-    inicio = min(idx_ventana * paso, max(0, len(resto) - cuerpo_len))
-    ventana = resto[inicio : inicio + cuerpo_len]
+    for i, (nombre, contenido) in enumerate(docs):
+        extra = 1 if ((i + rotacion_docs) % n_docs) < resto_cupo else 0
+        cupo_doc = base_cupo + extra
+        frag = _muestrear_documento_rotatorio(
+            nombre=nombre,
+            contenido=contenido,
+            presupuesto_chars=cupo_doc,
+            semilla_offset=semilla_offset + i,
+        )
+        if frag:
+            fragmentos.append(frag)
 
-    return (
-        f"{cabecera}\n\n[... SECCIÓN ROTATORIA DEL TEMARIO ...]\n\n{ventana}"
-    )
+    return "\n\n".join(fragmentos)
 
 
 def _llamar_gemini(
@@ -194,7 +268,7 @@ def generar_preguntas_test(
     margen = 5 if existentes_limpios else 3
     pedir = min(objetivo + margen, 35)
 
-    offset = len(existentes_limpios) + random.randint(0, 4)
+    offset = len(existentes_limpios) + random.randint(0, 7)
     recorte_texto = _seleccionar_fragmento_temario(
         texto_tema or "",
         max_chars=45000,
@@ -202,10 +276,10 @@ def generar_preguntas_test(
     )
 
     enfoque_principal = ENFOQUES_OPOSICION[
-        len(existentes_limpios) % len(ENFOQUES_OPOSICION)
+        offset % len(ENFOQUES_OPOSICION)
     ]
     enfoque_secundario = ENFOQUES_OPOSICION[
-        (len(existentes_limpios) + 1) % len(ENFOQUES_OPOSICION)
+        (offset + 2) % len(ENFOQUES_OPOSICION)
     ]
 
     bloque_evitar = ""
@@ -222,12 +296,13 @@ Eres un preparador riguroso de oposiciones. Redacta {pedir} preguntas tipo test 
 
 REGLAS ANTI-ERROR Y ESTILO EXAMEN (OBLIGATORIAS):
 1. Fidelidad absoluta al texto: usa SOLO información explícita del temario. No inventes plazos, porcentajes, órganos, competencias ni excepciones que no estén respaldados por el texto.
-2. Enfoque de oposición y variedad: prioriza en esta tanda especialmente "{enfoque_principal}" y "{enfoque_secundario}", explorando distintos apartados o artículos del texto en lugar de concentrarte en los mismos puntos obvios.
-3. No repetir preguntas ya hechas: no formules preguntas que pregunten lo mismo o compartan el mismo planteamiento que las preguntas listadas como ya existentes.
-4. Respuesta única indiscutible: comprueba antes de responder que la letra indicada en "respuesta_correcta" corresponde exactamente con la opción verdadera o correcta según el texto.
-5. Distractores claros y no ambiguos: haz que las otras 3 opciones sean claramente falsas, inexactas o contradictorias con el texto, evitando que dos opciones parezcan válidas a la vez.
-6. Justificación comprobable: en "explicacion", indica el fundamento exacto del texto que respalda la opción correcta y por qué se descartan las demás.
-7. Formato estricto: "respuesta_correcta" debe ser únicamente una letra mayúscula: "A", "B", "C" o "D".
+2. Cobertura de todo el contenido y documentos: si el temario contiene varios documentos o apartados, reparte las preguntas entre distintos archivos y secciones (no centres todas las preguntas en el preámbulo, introducción o primeros artículos si hay contenido posterior o más documentos).
+3. Enfoque de oposición y variedad: prioriza en esta tanda especialmente "{enfoque_principal}" y "{enfoque_secundario}".
+4. No repetir preguntas ya hechas: no formules preguntas que pregunten lo mismo o compartan el mismo planteamiento que las preguntas listadas como ya existentes.
+5. Respuesta única indiscutible: comprueba antes de responder que la letra indicada en "respuesta_correcta" corresponde exactamente con la opción verdadera o correcta según el texto.
+6. Distractores claros y no ambiguos: haz que las otras 3 opciones sean claramente falsas, inexactas o contradictorias con el texto, evitando que dos opciones parezcan válidas a la vez.
+7. Justificación comprobable: en "explicacion", indica el fundamento exacto del texto que respalda la opción correcta y por qué se descartan las demás.
+8. Formato estricto: "respuesta_correcta" debe ser únicamente una letra mayúscula: "A", "B", "C" o "D".
 {bloque_evitar}
 Devuelve ÚNICAMENTE un JSON válido (una lista de objetos) con este formato:
 [
