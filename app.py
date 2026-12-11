@@ -364,7 +364,7 @@ st.progress(
 )
 
 tab_exam, tab_temas, tab_stats = st.tabs(
-    ["📝 Exámenes Tipo Test", "📂 Temario y Exámenes PDF", "📈 Porcentajes e Historial"]
+    ["📝 Exámenes Tipo Test", "📂 Temario y Exámenes", "📈 Porcentajes e Historial"]
 )
 
 # ---------------------------------------------------------------------------
@@ -376,7 +376,7 @@ with tab_exam:
             """
             <div class="panel-card">
                 <h3 style="margin-top:0;">Empieza cargando tu primer tema</h3>
-                <p style="color:#475569; margin-bottom:0;">Ve a la pestaña <strong>Temario y Exámenes PDF</strong>, sube uno o varios documentos (.pdf, .docx o .odt) y genera exámenes tipo test ilimitados.</p>
+                <p style="color:#475569; margin-bottom:0;">Ve a la pestaña <strong>Temario y Exámenes</strong>, sube uno o varios documentos (.pdf, .docx, .odt o .pptx) y genera exámenes tipo test ilimitados.</p>
             </div>
             """,
             unsafe_allow_html=True,
@@ -763,7 +763,7 @@ with tab_exam:
                             st.rerun()
 
 # ---------------------------------------------------------------------------
-# PESTAÑA 2: TEMARIO Y EXÁMENES EN PDF
+# PESTAÑA 2: TEMARIO Y EXÁMENES
 # ---------------------------------------------------------------------------
 with tab_temas:
     col_izq, col_der = st.columns([1, 1.35], gap="large")
@@ -776,15 +776,17 @@ with tab_temas:
             bloque = st.text_input("Bloque", value="Legislación General")
             titulo = st.text_input("Título del tema", placeholder="Ej. Ley 39/2015")
             archivos_tema = st.file_uploader(
-                "Sube uno o más archivos (.pdf, .docx o .odt)",
-                type=["pdf", "docx", "odt"],
+                "Sube uno o más archivos (.pdf, .docx, .odt o .pptx)",
+                type=["pdf", "docx", "odt", "pptx"],
                 accept_multiple_files=True,
             )
             enviar = st.form_submit_button("Guardar tema")
 
         if enviar:
             if not titulo.strip() or not archivos_tema:
-                st.error("Indica un título y sube al menos un archivo .pdf, .docx o .odt.")
+                st.error(
+                    "Indica un título y sube al menos un archivo .pdf, .docx, .odt o .pptx."
+                )
             else:
                 documentos_extraidos = []
                 with st.spinner("Extrayendo texto de los archivos..."):
@@ -819,62 +821,89 @@ with tab_temas:
         st.markdown("</div>", unsafe_allow_html=True)
 
         st.markdown('<div class="panel-card">', unsafe_allow_html=True)
-        st.markdown("#### Importar examen oficial en PDF (sin respuestas)")
-        pdf_examen = st.file_uploader(
-            "Sube un PDF de examen tipo test",
-            type=["pdf"],
-            key="upload_examen_oficial_pdf",
+        st.markdown("#### Importar examen tipo test al banco (PDF, Word u ODT)")
+        archivo_examen = st.file_uploader(
+            "Sube un examen tipo test (.pdf, .docx o .odt)",
+            type=["pdf", "docx", "odt"],
+            key="upload_examen_oficial_doc",
         )
 
         if st.button(
-            "🔍 Extraer, resolver respuestas y guardar",
-            key="btn_importar_ex_pdf",
+            "🔍 Extraer, resolver y guardar en el banco",
+            key="btn_importar_ex_doc",
             use_container_width=True,
         ):
-            if not pdf_examen:
-                st.warning("Sube primero un archivo PDF de examen.")
+            if not archivo_examen:
+                st.warning("Sube primero un archivo de examen (.pdf, .docx o .odt).")
             elif not temas:
                 st.warning("Carga al menos un tema antes para asociar las preguntas.")
             else:
                 try:
                     with st.spinner(
-                        "Leyendo PDF, resolviendo respuestas y clasificando por tema..."
+                        "Leyendo documento, resolviendo respuestas y guardando en el banco..."
                     ):
-                        texto_ex = extraer_texto_documento(pdf_examen)
+                        texto_ex = extraer_texto_documento(archivo_examen)
                         resueltas = importar_y_resolver_examen_pdf(texto_ex, temas)
 
                     if not resueltas:
-                        st.error("No se pudieron extraer preguntas válidas de ese PDF.")
+                        st.error("No se pudieron extraer preguntas válidas de ese archivo.")
                     else:
-                        mapa_id_por_num = {
-                            int(t["numero_tema"]): t["id"] for t in temas
-                        }
-                        tema_defecto_id = temas[0]["id"]
-                        for r in resueltas:
-                            t_id = mapa_id_por_num.get(
-                                int(r["numero_tema"]), tema_defecto_id
-                            )
-                            guardar_preguntas(t_id, [r])
+                        mapa_tema_por_num = {int(t["numero_tema"]): t for t in temas}
+                        tema_defecto = temas[0]
+                        preguntas_para_jugar = []
 
-                        st.session_state["ultimo_examen_importado"] = resueltas
+                        for r in resueltas:
+                            t_obj = mapa_tema_por_num.get(
+                                int(r.get("numero_tema", tema_defecto["numero_tema"])),
+                                tema_defecto,
+                            )
+                            ids_guardados = guardar_preguntas(t_obj["id"], [r])
+                            p_item = dict(r)
+                            if ids_guardados:
+                                p_item["id"] = ids_guardados[0]
+                            p_item["tema_id"] = t_obj["id"]
+                            p_item["numero_tema"] = t_obj["numero_tema"]
+                            p_item["titulo_tema"] = t_obj["titulo"]
+                            preguntas_para_jugar.append(p_item)
+
+                        st.session_state["ultimo_examen_importado"] = preguntas_para_jugar
+                        st.session_state["ultimo_examen_nombre"] = archivo_examen.name
                         st.success(
-                            f"Se procesaron {len(resueltas)} preguntas y se sincronizaron en el banco (sin duplicados)."
+                            f"Se guardaron {len(preguntas_para_jugar)} preguntas en el banco (sin duplicados). Ya puedes contestarlas o hacerlas en test."
                         )
                         st.rerun()
                 except Exception as exc:
-                    st.error(f"Error al importar el examen en PDF: {exc}")
+                    st.error(f"Error al importar el examen: {exc}")
 
         if st.session_state.get("ultimo_examen_importado"):
+            preguntas_imp = st.session_state["ultimo_examen_importado"]
+            nombre_imp = st.session_state.get("ultimo_examen_nombre", "Examen importado")
             st.markdown("---")
+            if st.button(
+                f"📝 Contestar ahora este examen en modo test ({len(preguntas_imp)} preguntas)",
+                type="primary",
+                key="btn_jugar_examen_importado",
+                use_container_width=True,
+            ):
+                copia_imp = [dict(q) for q in preguntas_imp]
+                random.shuffle(copia_imp)
+                st.session_state["examen_preguntas"] = copia_imp
+                st.session_state["examen_modo"] = "Examen importado"
+                st.session_state["examen_temas_label"] = nombre_imp
+                st.session_state["examen_penalizacion"] = PENALIZACION_DEFAULT
+                st.session_state["examen_estilo_correccion"] = "Al entregar examen"
+                st.session_state["examen_corregido"] = False
+                st.session_state["examen_resultado"] = None
+                st.session_state["examen_num"] = st.session_state.get("examen_num", 0) + 1
+                st.toast("Examen cargado en la pestaña 'Exámenes Tipo Test'. ¡Ve allí a responderlo!")
+
             solo_baja = st.checkbox(
                 "Mostrar solo marcadas como ⚠️ Revisar",
                 value=False,
                 key="chk_solo_baja_confianza",
             )
-            st.markdown("**Preguntas resueltas del último PDF:**")
-            for idx, q in enumerate(
-                st.session_state["ultimo_examen_importado"], start=1
-            ):
+            st.markdown("**Resumen guardado en el banco (también disponible en 'Banco guardado'):**")
+            for idx, q in enumerate(preguntas_imp, start=1):
                 if solo_baja and not q.get("baja_confianza"):
                     continue
                 alerta = " · ⚠️ Revisar" if q.get("baja_confianza") else ""
@@ -919,7 +948,7 @@ with tab_temas:
 
             nuevos = st.file_uploader(
                 "Añadir más documentos a este tema",
-                type=["pdf", "docx", "odt"],
+                type=["pdf", "docx", "odt", "pptx"],
                 accept_multiple_files=True,
                 key=f"mas_docs_{t_act['id']}",
             )
