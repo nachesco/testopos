@@ -11,6 +11,7 @@ from src.database import (
     guardar_preguntas,
     init_db,
     listar_documentos_tema,
+    listar_enunciados_tema,
     listar_historial_tests,
     listar_preguntas_temas,
     listar_temas,
@@ -494,12 +495,14 @@ with tab_exam:
                             for t_obj in temas_seleccionados:
                                 if len(preguntas_examen) >= int(num_preguntas):
                                     break
+                                prev_enun = listar_enunciados_tema(t_obj["id"])
                                 nuevas = generar_preguntas_test(
                                     t_obj["texto_completo"],
                                     num_preguntas=min(
                                         reparto,
                                         int(num_preguntas) - len(preguntas_examen),
                                     ),
+                                    preguntas_existentes=prev_enun,
                                 )
                                 ids_new = guardar_preguntas(t_obj["id"], nuevas)
                                 for p_dict, p_id in zip(nuevas, ids_new):
@@ -520,8 +523,11 @@ with tab_exam:
                                 cupo = base + (1 if idx_t < resto else 0)
                                 if cupo <= 0:
                                     continue
+                                prev_enun = listar_enunciados_tema(t_obj["id"])
                                 nuevas = generar_preguntas_test(
-                                    t_obj["texto_completo"], num_preguntas=cupo
+                                    t_obj["texto_completo"],
+                                    num_preguntas=cupo,
+                                    preguntas_existentes=prev_enun,
                                 )
                                 ids_new = guardar_preguntas(t_obj["id"], nuevas)
                                 for p_dict, p_id in zip(nuevas, ids_new):
