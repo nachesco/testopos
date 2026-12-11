@@ -3,9 +3,8 @@ import os
 import re
 import sqlite3
 from typing import Any, Dict, List, Optional
-from src.config import DB_PATH
 import streamlit as st
-
+from src.config import DB_PATH
 try:
   import psycopg
   from psycopg.rows import dict_row
@@ -24,6 +23,7 @@ class _CursorAdapter:
   def __init__(self, raw_cursor: Any, is_postgres: bool):
     self._cur = raw_cursor
     self._is_postgres = is_postgres
+    self._last_inserted_id: Optional[int] = None
 
   def _adapt_sql(self, sql: str) -> str:
     if not self._is_postgres:
@@ -39,11 +39,26 @@ class _CursorAdapter:
     query = self._adapt_sql(sql).strip()
     if not query:
       return self
-    if self._is_postgres and query.upper().startswith("INSERT INTO "):
+    self._last_inserted_id = None
+    is_insert = self._is_postgres and query.upper().startswith("INSERT INTO ")
+    if is_insert:
       sin_punto_coma = query.rstrip(";").strip()
       if "RETURNING " not in sin_punto_coma.upper():
         query = f"{sin_punto_coma} RETURNING id;"
     self._cur.execute(query, params if params is not None else ())
+    if is_insert:
+      try:
+        row = self._cur.fetchone()
+        if isinstance(row, dict):
+          val = row.get("id")
+        elif row is not None:
+          val = row[0]
+        else:
+          val = None
+        if val is not None:
+          self._last_inserted_id = int(val)
+      except Exception:
+        self._last_inserted_id = None
     return self
 
   def fetchone(self) -> Optional[Dict[str, Any]]:
@@ -58,12 +73,7 @@ class _CursorAdapter:
   def lastrowid(self) -> Optional[int]:
     if not self._is_postgres:
       return getattr(self._cur, "lastrowid", None)
-    row = self._cur.fetchone()
-    if isinstance(row, dict):
-      return row.get("id")
-    if row is not None:
-      return row[0]
-    return None
+    return self._last_inserted_id
 
 
 class _ConnectionAdapter:
@@ -111,7 +121,39 @@ def get_connection() -> _ConnectionAdapter:
 
 
 def _normalizar_enunciado(texto: str) -> str:
-  return re.sub(r"\s+", " ", (texto or "").strip().lower())
+  limpio = (texto or "").strip().lower()
+  limpio = re.sub(r"[^\w\sáéíóúüñ]", " ", limpio, flags=re.UNICODE)
+  return re.sub(r"\s+", " ", limpio).strip()
+
+
+def _tokens_relevantes(texto: str) -> set:
+  stop = {
+      "el", "la", "los", "las", "un", "una", "unos", "unas", "de", "del",
+      "al", "a", "en", "por", "para", "con", "sin", "sobre", "entre",
+      "y", "o", "u", "que", "cual", "cuales", "segun", "según", "es", "son",
+      "ser", "estar", "haber", "como", "mas", "más", "pero", "si", "no",
+  }
+  norm = _normalizar_enunciado(texto)
+  return {tok for tok in norm.split() if len(tok) > 2 and tok not in stop}
+
+
+def _es_similar(enunciado_a: str, enunciado_b: str, umbral: float = 0.78) -> bool:
+  na = _normalizar_enunciado(enunciado_a)
+  nb = _normalizar_enunciado(enunciado_b)
+  if not na or not nb:
+    return False
+  if na == nb:
+    return True
+  ta = _tokens_relevantes(na)
+  tb = _tokens_relevantes(nb)
+  if not ta or not tb:
+    return False
+  inter = len(ta & tb)
+  union = len(ta | tb)
+  jaccard = inter / union if union else 0.0
+  min_len = min(len(ta), len(tb))
+  overlap = inter / min_len if min_len else 0.0
+  return jaccard >= umbral or (min_len >= 5 and overlap >= 0.88)
 
 
 def init_db() -> None:
@@ -233,6 +275,7 @@ def _invalidar_caches_lectura() -> None:
   listar_documentos_tema.clear()
   listar_historial_tests.clear()
   obtener_estadisticas_temario.clear()
+  listar_enunciados_tema.clear()
 
 
 def crear_tema(
@@ -298,7 +341,7 @@ def agregar_documentos_a_tema(
   return insertados
 
 
-@st.cache_data(ttl=10, show_spinner=False)
+@st.cache_data(ttl=15, show_spinner=False)
 def listar_documentos_tema(tema_id: int) -> List[Dict[str, Any]]:
   with get_connection() as conn:
     rows = conn.execute(
@@ -314,7 +357,7 @@ def listar_documentos_tema(tema_id: int) -> List[Dict[str, Any]]:
     return [dict(row) for row in rows]
 
 
-@st.cache_data(ttl=10, show_spinner=False)
+@st.cache_data(ttl=15, show_spinner=False)
 def listar_temas() -> List[Dict[str, Any]]:
   with get_connection() as conn:
     rows = conn.execute(
@@ -323,8 +366,25 @@ def listar_temas() -> List[Dict[str, Any]]:
     return [dict(row) for row in rows]
 
 
+@st.cache_data(ttl=15, show_spinner=False)
+def listar_enunciados_tema(tema_id: int, limite: int = 45) -> List[str]:
+  """Devuelve los últimos enunciados guardados de un tema para evitar repeticiones."""
+  with get_connection() as conn:
+    rows = conn.execute(
+        """
+            SELECT enunciado
+            FROM preguntas
+            WHERE tema_id = ?
+            ORDER BY id DESC
+            LIMIT ?;
+            """,
+        (tema_id, max(1, int(limite))),
+    ).fetchall()
+    return [str(r["enunciado"]).strip() for r in rows if r.get("enunciado")]
+
+
 def guardar_preguntas(tema_id: int, preguntas: List[Dict[str, str]]) -> List[int]:
-  """Guarda preguntas evitando duplicados por enunciado dentro del mismo tema."""
+  """Guarda preguntas evitando duplicados exactos y muy similares dentro del tema."""
   ids: List[int] = []
   insertadas_nuevas = False
   with get_connection() as conn:
@@ -333,16 +393,31 @@ def guardar_preguntas(tema_id: int, preguntas: List[Dict[str, str]]) -> List[int
         "SELECT id, enunciado FROM preguntas WHERE tema_id = ?;",
         (tema_id,),
     ).fetchall()
-    mapa_existentes = {
-        _normalizar_enunciado(r["enunciado"]): int(r["id"]) for r in existentes
+    lista_existentes = [
+        (int(r["id"]), str(r["enunciado"])) for r in existentes if r.get("enunciado")
+    ]
+    mapa_exacto = {
+        _normalizar_enunciado(enun): pid for pid, enun in lista_existentes
     }
 
     for p in preguntas:
-      clave = _normalizar_enunciado(p.get("enunciado", ""))
+      enunciado = str(p.get("enunciado", "")).strip()
+      clave = _normalizar_enunciado(enunciado)
       if not clave:
         continue
-      if clave in mapa_existentes:
-        ids.append(mapa_existentes[clave])
+
+      if clave in mapa_exacto:
+        ids.append(mapa_exacto[clave])
+        continue
+
+      duplicado_similar_id: Optional[int] = None
+      for pid, enun_prev in lista_existentes:
+        if _es_similar(enunciado, enun_prev):
+          duplicado_similar_id = pid
+          break
+
+      if duplicado_similar_id is not None:
+        ids.append(duplicado_similar_id)
         continue
 
       cursor.execute(
@@ -354,7 +429,7 @@ def guardar_preguntas(tema_id: int, preguntas: List[Dict[str, str]]) -> List[int
                 """,
           (
               tema_id,
-              p["enunciado"],
+              enunciado,
               p["opcion_a"],
               p["opcion_b"],
               p["opcion_c"],
@@ -364,9 +439,11 @@ def guardar_preguntas(tema_id: int, preguntas: List[Dict[str, str]]) -> List[int
           ),
       )
       nuevo_id = int(cursor.lastrowid or 0)
-      mapa_existentes[clave] = nuevo_id
-      ids.append(nuevo_id)
-      insertadas_nuevas = True
+      if nuevo_id:
+        mapa_exacto[clave] = nuevo_id
+        lista_existentes.append((nuevo_id, enunciado))
+        ids.append(nuevo_id)
+        insertadas_nuevas = True
     conn.commit()
   if insertadas_nuevas:
     _invalidar_caches_lectura()
@@ -466,7 +543,7 @@ def registrar_test(
   return nuevo_id
 
 
-@st.cache_data(ttl=10, show_spinner=False)
+@st.cache_data(ttl=15, show_spinner=False)
 def listar_historial_tests() -> List[Dict[str, Any]]:
   with get_connection() as conn:
     rows = conn.execute(
@@ -475,7 +552,7 @@ def listar_historial_tests() -> List[Dict[str, Any]]:
     return [dict(row) for row in rows]
 
 
-@st.cache_data(ttl=10, show_spinner=False)
+@st.cache_data(ttl=15, show_spinner=False)
 def obtener_estadisticas_temario() -> Dict[str, Any]:
   """Calcula porcentajes por tema, fallos totales y porcentaje global del temario."""
   temas = listar_temas()

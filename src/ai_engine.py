@@ -1,11 +1,21 @@
 import json
+import random
 import re
 import time
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 from google import genai
 from google.genai import types
 from google.genai.errors import APIError
 from src.config import GEMINI_API_KEY, GEMINI_MODEL
+
+
+ENFOQUES_OPOSICION = [
+    "plazos, fechas, cómputos y duraciones exactas",
+    "excepciones, salvedades, límites y cláusulas restrictivas ('excepto', 'salvo', 'únicamente', 'no')",
+    "órganos competentes, funciones, procedimientos y fases administrativas",
+    "supuestos prácticos y aplicación de conceptos a situaciones concretas del temario",
+    "requisitos, condiciones, definiciones, clasificaciones y diferencias entre figuras similares",
+]
 
 
 def _limpiar_json(texto: str) -> str:
@@ -16,7 +26,67 @@ def _limpiar_json(texto: str) -> str:
 
 
 def _normalizar_clave(texto: str) -> str:
-    return re.sub(r"\s+", " ", (texto or "").strip().lower())
+    limpio = (texto or "").strip().lower()
+    limpio = re.sub(r"[^\w\sáéíóúüñ]", " ", limpio, flags=re.UNICODE)
+    return re.sub(r"\s+", " ", limpio).strip()
+
+
+def _tokens_clave(texto: str) -> set:
+    stop = {
+        "el", "la", "los", "las", "un", "una", "unos", "unas", "de", "del",
+        "al", "a", "en", "por", "para", "con", "sin", "sobre", "entre",
+        "y", "o", "u", "que", "cual", "cuales", "segun", "según", "es", "son",
+        "ser", "estar", "haber", "como", "mas", "más", "pero", "si", "no",
+    }
+    return {t for t in _normalizar_clave(texto).split() if len(t) > 2 and t not in stop}
+
+
+def _es_parecido(enun_a: str, enun_b: str, umbral: float = 0.78) -> bool:
+    na = _normalizar_clave(enun_a)
+    nb = _normalizar_clave(enun_b)
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    ta = _tokens_clave(na)
+    tb = _tokens_clave(nb)
+    if not ta or not tb:
+        return False
+    inter = len(ta & tb)
+    union = len(ta | tb)
+    jaccard = inter / union if union else 0.0
+    min_len = min(len(ta), len(tb))
+    overlap = inter / min_len if min_len else 0.0
+    return jaccard >= umbral or (min_len >= 5 and overlap >= 0.88)
+
+
+def _seleccionar_fragmento_temario(
+    texto_tema: str,
+    max_chars: int = 45000,
+    semilla_offset: int = 0,
+) -> str:
+    """Selecciona un fragmento representativo del temario rotando ventanas si es extenso."""
+    limpio = (texto_tema or "").strip()
+    if len(limpio) <= max_chars:
+        return limpio
+
+    cabecera_len = min(8000, max_chars // 5)
+    cuerpo_len = max_chars - cabecera_len
+    cabecera = limpio[:cabecera_len]
+    resto = limpio[cabecera_len:]
+
+    if len(resto) <= cuerpo_len:
+        return limpio
+
+    paso = max(cuerpo_len // 2, 4000)
+    num_ventanas = max(1, (len(resto) - cuerpo_len) // paso + 1)
+    idx_ventana = abs(int(semilla_offset)) % num_ventanas
+    inicio = min(idx_ventana * paso, max(0, len(resto) - cuerpo_len))
+    ventana = resto[inicio : inicio + cuerpo_len]
+
+    return (
+        f"{cabecera}\n\n[... SECCIÓN ROTATORIA DEL TEMARIO ...]\n\n{ventana}"
+    )
 
 
 def _llamar_gemini(
@@ -43,10 +113,14 @@ def _llamar_gemini(
     raise ultimo_error
 
 
-def _validar_preguntas(preguntas: List[Dict[str, Any]]) -> List[Dict[str, str]]:
-    """Filtra preguntas incompletas, ambiguas o con clave de respuesta inválida."""
+def _validar_preguntas(
+    preguntas: List[Dict[str, Any]],
+    enunciados_a_evitar: Optional[List[str]] = None,
+) -> List[Dict[str, str]]:
+    """Filtra preguntas incompletas, ambiguas, con clave inválida o repetidas/similares."""
     validadas: List[Dict[str, str]] = []
-    vistas = set()
+    vistas_enun: List[str] = []
+    evitar = [str(e).strip() for e in (enunciados_a_evitar or []) if str(e).strip()]
 
     for item in preguntas:
         if not isinstance(item, dict):
@@ -81,11 +155,13 @@ def _validar_preguntas(preguntas: List[Dict[str, Any]]) -> List[Dict[str, str]]:
         ):
             continue
 
-        clave_enun = _normalizar_clave(enunciado)
-        if clave_enun in vistas:
+        if any(_es_parecido(enunciado, prev) for prev in vistas_enun):
             continue
-        vistas.add(clave_enun)
 
+        if any(_es_parecido(enunciado, evit) for evit in evitar):
+            continue
+
+        vistas_enun.append(enunciado)
         validadas.append(
             {
                 "enunciado": enunciado,
@@ -102,28 +178,57 @@ def _validar_preguntas(preguntas: List[Dict[str, Any]]) -> List[Dict[str, str]]:
 
 
 def generar_preguntas_test(
-    texto_tema: str, num_preguntas: int = 10
+    texto_tema: str,
+    num_preguntas: int = 10,
+    preguntas_existentes: Optional[List[str]] = None,
 ) -> List[Dict[str, str]]:
-    """Genera preguntas tipo test de 4 opciones fieles al temario y validadas."""
+    """Genera preguntas tipo test de 4 opciones variadas, fieles al temario y sin repetir previas."""
     if not GEMINI_API_KEY:
         raise ValueError("Falta GEMINI_API_KEY en el entorno o en el archivo .env.")
 
     client = genai.Client(api_key=GEMINI_API_KEY)
     objetivo = max(1, int(num_preguntas))
-    pedir = min(objetivo + 3, 35)
-    recorte_texto = (texto_tema or "")[:45000]
+    existentes_limpios = [
+        str(p).strip() for p in (preguntas_existentes or []) if str(p).strip()
+    ]
+    margen = 5 if existentes_limpios else 3
+    pedir = min(objetivo + margen, 35)
+
+    offset = len(existentes_limpios) + random.randint(0, 4)
+    recorte_texto = _seleccionar_fragmento_temario(
+        texto_tema or "",
+        max_chars=45000,
+        semilla_offset=offset,
+    )
+
+    enfoque_principal = ENFOQUES_OPOSICION[
+        len(existentes_limpios) % len(ENFOQUES_OPOSICION)
+    ]
+    enfoque_secundario = ENFOQUES_OPOSICION[
+        (len(existentes_limpios) + 1) % len(ENFOQUES_OPOSICION)
+    ]
+
+    bloque_evitar = ""
+    if existentes_limpios:
+        muestra_evitar = existentes_limpios[:45]
+        listado_evitar = "\n".join(f"- {e}" for e in muestra_evitar)
+        bloque_evitar = f"""
+PREGUNTAS YA EXISTENTES EN EL BANCO (PROHIBIDO REPETIR O PARAFRÁSEAR DE FORMA EQUIVALENTE):
+{listado_evitar}
+"""
 
     prompt = f"""
 Eres un preparador riguroso de oposiciones. Redacta {pedir} preguntas tipo test de 4 opciones (A, B, C, D) basadas EXCLUSIVAMENTE en el temario proporcionado.
 
 REGLAS ANTI-ERROR Y ESTILO EXAMEN (OBLIGATORIAS):
 1. Fidelidad absoluta al texto: usa SOLO información explícita del temario. No inventes plazos, porcentajes, órganos, competencias ni excepciones que no estén respaldados por el texto.
-2. Enfoque de oposición: prioriza plazos exactos, órganos competentes, mayorías, requisitos y excepciones ("excepto", "salvo", "únicamente", "no"), cuidando al máximo las palabras clave.
-3. Respuesta única indiscutible: comprueba antes de responder que la letra indicada en "respuesta_correcta" corresponde exactamente con la opción verdadera o correcta según el texto.
-4. Distractores claros y no ambiguos: haz que las otras 3 opciones sean claramente falsas, inexactas o contradictorias con el texto, evitando que dos opciones parezcan válidas a la vez.
-5. Justificación comprobable: en "explicacion", indica el fundamento exacto del texto que respalda la opción correcta y por qué se descartan las demás.
-6. Formato estricto: "respuesta_correcta" debe ser únicamente una letra mayúscula: "A", "B", "C" o "D".
-
+2. Enfoque de oposición y variedad: prioriza en esta tanda especialmente "{enfoque_principal}" y "{enfoque_secundario}", explorando distintos apartados o artículos del texto en lugar de concentrarte en los mismos puntos obvios.
+3. No repetir preguntas ya hechas: no formules preguntas que pregunten lo mismo o compartan el mismo planteamiento que las preguntas listadas como ya existentes.
+4. Respuesta única indiscutible: comprueba antes de responder que la letra indicada en "respuesta_correcta" corresponde exactamente con la opción verdadera o correcta según el texto.
+5. Distractores claros y no ambiguos: haz que las otras 3 opciones sean claramente falsas, inexactas o contradictorias con el texto, evitando que dos opciones parezcan válidas a la vez.
+6. Justificación comprobable: en "explicacion", indica el fundamento exacto del texto que respalda la opción correcta y por qué se descartan las demás.
+7. Formato estricto: "respuesta_correcta" debe ser únicamente una letra mayúscula: "A", "B", "C" o "D".
+{bloque_evitar}
 Devuelve ÚNICAMENTE un JSON válido (una lista de objetos) con este formato:
 [
   {{
@@ -141,8 +246,9 @@ TEMARIO:
 {recorte_texto}
 """
 
+    temperatura = 0.35 if existentes_limpios else 0.25
     config = types.GenerateContentConfig(
-        temperature=0.2,
+        temperature=temperatura,
         response_mime_type="application/json",
     )
 
@@ -157,7 +263,7 @@ TEMARIO:
     if not isinstance(data, list):
         data = []
 
-    validadas = _validar_preguntas(data)
+    validadas = _validar_preguntas(data, enunciados_a_evitar=existentes_limpios)
     return validadas[:objetivo]
 
 
@@ -293,7 +399,7 @@ def importar_y_resolver_examen_pdf(
     )
 
     todas_resueltas: List[Dict[str, Any]] = []
-    enunciados_vistos = set()
+    enunciados_vistos: List[str] = []
 
     for bloque in bloques:
         parciales = _resolver_bloque_examen(
@@ -303,9 +409,8 @@ def importar_y_resolver_examen_pdf(
             numero_tema_defecto=numero_tema_defecto,
         )
         for preg in parciales:
-            clave = _normalizar_clave(preg["enunciado"])
-            if clave not in enunciados_vistos:
-                enunciados_vistos.add(clave)
+            if not any(_es_parecido(preg["enunciado"], prev) for prev in enunciados_vistos):
+                enunciados_vistos.append(preg["enunciado"])
                 todas_resueltas.append(preg)
 
     return todas_resueltas
