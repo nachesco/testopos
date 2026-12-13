@@ -525,7 +525,8 @@ def actualizar_respuesta_pregunta(pregunta_id: int, nueva_respuesta: str) -> Non
     conn.commit()
   _invalidar_caches_lectura()
 
-def actualizar_pregunta_completa(
+
+def actualizar_pregunta(
     pregunta_id: int,
     enunciado: str,
     opcion_a: str,
@@ -535,7 +536,7 @@ def actualizar_pregunta_completa(
     respuesta_correcta: str,
     explicacion: str,
 ) -> None:
-  """Actualiza todos los campos editables de una pregunta del banco."""
+  """Actualiza todos los campos de una pregunta del banco."""
   letra = (respuesta_correcta or "").strip().upper()
   if not pregunta_id or letra not in {"A", "B", "C", "D"}:
     return
@@ -548,18 +549,12 @@ def actualizar_pregunta_completa(
   ]
   if not enun_limpio or not all(ops):
     return
-  expl_limpia = (explicacion or "").strip()
   with get_connection() as conn:
     conn.execute(
         """
             UPDATE preguntas
-            SET enunciado = ?,
-                opcion_a = ?,
-                opcion_b = ?,
-                opcion_c = ?,
-                opcion_d = ?,
-                respuesta_correcta = ?,
-                explicacion = ?
+            SET enunciado = ?, opcion_a = ?, opcion_b = ?, opcion_c = ?, opcion_d = ?,
+                respuesta_correcta = ?, explicacion = ?
             WHERE id = ?;
             """,
         (
@@ -569,12 +564,13 @@ def actualizar_pregunta_completa(
             ops[2],
             ops[3],
             letra,
-            expl_limpia,
+            (explicacion or "").strip(),
             int(pregunta_id),
         ),
     )
     conn.commit()
   _invalidar_caches_lectura()
+
 
 def listar_preguntas_temas(
     tema_ids: List[int], solo_falladas: bool = False
