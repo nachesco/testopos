@@ -5,9 +5,12 @@ import streamlit as st
 from src.config import PENALIZACION_DEFAULT
 from src.database import (
     actualizar_respuesta_pregunta,
+    actualizar_tema,
     agregar_documentos_a_tema,
     crear_tema,
+    eliminar_documento_tema,
     eliminar_pregunta,
+    eliminar_tema,
     guardar_preguntas,
     init_db,
     listar_documentos_tema,
@@ -921,7 +924,7 @@ with tab_temas:
 
     with col_der:
         st.markdown('<div class="panel-card">', unsafe_allow_html=True)
-        st.markdown("#### Documentos y porcentaje por tema")
+        st.markdown("#### Gestionar tema y documentos")
         if not temas:
             st.info("Aún no tienes temas cargados.")
         else:
@@ -938,20 +941,65 @@ with tab_temas:
                 delta=f"{p_info.get('pct_acierto', 0.0)}% acierto",
             )
 
-            if docs:
-                st.dataframe(
-                    [
-                        {
-                            "Archivo": d["nombre_archivo"],
-                            "Caracteres": d["caracteres"],
-                            "Subido": d["fecha_subida"][:16].replace("T", " "),
-                        }
-                        for d in docs
-                    ],
-                    use_container_width=True,
-                    hide_index=True,
-                )
+            with st.expander("✏️ Editar datos del tema (número, bloque o título)", expanded=False):
+                with st.form(f"form_editar_tema_{t_act['id']}"):
+                    c_ed1, c_ed2 = st.columns([1, 2])
+                    with c_ed1:
+                        edit_num = st.number_input(
+                            "Número de tema",
+                            min_value=1,
+                            step=1,
+                            value=int(t_act["numero_tema"]),
+                            key=f"edit_num_{t_act['id']}",
+                        )
+                    with c_ed2:
+                        edit_bloque = st.text_input(
+                            "Bloque",
+                            value=str(t_act["bloque"]),
+                            key=f"edit_bloque_{t_act['id']}",
+                        )
+                    edit_titulo = st.text_input(
+                        "Título del tema",
+                        value=str(t_act["titulo"]),
+                        key=f"edit_titulo_{t_act['id']}",
+                    )
+                    guardar_edicion = st.form_submit_button("💾 Guardar cambios del tema")
 
+                if guardar_edicion:
+                    if not edit_titulo.strip():
+                        st.error("El título del tema no puede quedar vacío.")
+                    else:
+                        actualizar_tema(
+                            tema_id=t_act["id"],
+                            numero_tema=int(edit_num),
+                            bloque=edit_bloque.strip() or "General",
+                            titulo=edit_titulo.strip(),
+                        )
+                        st.success("Tema actualizado correctamente.")
+                        st.rerun()
+
+            st.markdown("**Documentos vinculados al tema**")
+            if not docs:
+                st.caption("Este tema aún no tiene documentos individuales registrados.")
+            else:
+                for d in docs:
+                    col_d1, col_d2, col_d3 = st.columns([3.2, 1.5, 0.8])
+                    with col_d1:
+                        st.markdown(f"📄 **{d['nombre_archivo']}**")
+                    with col_d2:
+                        fecha_corta = str(d.get("fecha_subida", ""))[:16].replace("T", " ")
+                        st.caption(f"{d.get('caracteres', 0)} car. · {fecha_corta}")
+                    with col_d3:
+                        if st.button(
+                            "🗑️",
+                            key=f"del_doc_{t_act['id']}_{d['id']}",
+                            help=f"Eliminar {d['nombre_archivo']}",
+                        ):
+                            eliminar_documento_tema(d["id"], t_act["id"])
+                            st.toast(f"Documento '{d['nombre_archivo']}' eliminado.")
+                            st.rerun()
+
+            st.markdown("---")
             nuevos = st.file_uploader(
                 "Añadir más documentos a este tema",
                 type=["pdf", "docx", "odt", "pptx"],
@@ -973,6 +1021,18 @@ with tab_temas:
                         agregar_documentos_a_tema(t_act["id"], extraidos)
                         st.success(f"Añadidos {len(extraidos)} archivo(s).")
                         st.rerun()
+
+            with st.expander("🗑️ Zona peligrosa · Eliminar tema completo", expanded=False):
+                st.warning(
+                    "Al borrar el tema se eliminarán también sus documentos y preguntas guardadas."
+                )
+                if st.button(
+                    f"Eliminar T{t_act['numero_tema']} · {t_act['titulo']}",
+                    key=f"btn_del_tema_{t_act['id']}",
+                ):
+                    eliminar_tema(t_act["id"])
+                    st.success("Tema eliminado.")
+                    st.rerun()
         st.markdown("</div>", unsafe_allow_html=True)
 
 # ---------------------------------------------------------------------------

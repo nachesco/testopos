@@ -5,6 +5,7 @@ import sqlite3
 from typing import Any, Dict, List, Optional
 import streamlit as st
 from src.config import DB_PATH
+
 try:
   import psycopg
   from psycopg.rows import dict_row
@@ -312,6 +313,44 @@ def crear_tema(
   return nuevo_id
 
 
+def actualizar_tema(
+    tema_id: int,
+    numero_tema: int,
+    bloque: str,
+    titulo: str,
+) -> None:
+  """Actualiza el número, bloque y título de un tema existente."""
+  if not tema_id:
+    return
+  titulo_limpio = (titulo or "").strip()
+  if not titulo_limpio:
+    return
+  bloque_limpio = (bloque or "").strip() or "General"
+  with get_connection() as conn:
+    conn.execute(
+        """
+            UPDATE temas
+            SET numero_tema = ?, bloque = ?, titulo = ?
+            WHERE id = ?;
+            """,
+        (int(numero_tema), bloque_limpio, titulo_limpio, int(tema_id)),
+    )
+    conn.commit()
+  _invalidar_caches_lectura()
+
+
+def eliminar_tema(tema_id: int) -> None:
+  """Elimina un tema junto con sus documentos y preguntas asociadas."""
+  if not tema_id:
+    return
+  with get_connection() as conn:
+    conn.execute("DELETE FROM documentos_tema WHERE tema_id = ?;", (int(tema_id),))
+    conn.execute("DELETE FROM preguntas WHERE tema_id = ?;", (int(tema_id),))
+    conn.execute("DELETE FROM temas WHERE id = ?;", (int(tema_id),))
+    conn.commit()
+  _invalidar_caches_lectura()
+
+
 def agregar_documentos_a_tema(
     tema_id: int, documentos: List[Dict[str, str]]
 ) -> int:
@@ -339,6 +378,21 @@ def agregar_documentos_a_tema(
   if insertados > 0:
     _invalidar_caches_lectura()
   return insertados
+
+
+def eliminar_documento_tema(documento_id: int, tema_id: int) -> None:
+  """Elimina un documento de un tema y reconstruye el texto completo del tema."""
+  if not documento_id or not tema_id:
+    return
+  with get_connection() as conn:
+    cursor = conn.cursor()
+    cursor.execute(
+        "DELETE FROM documentos_tema WHERE id = ? AND tema_id = ?;",
+        (int(documento_id), int(tema_id)),
+    )
+    _reconstruir_texto_tema(cursor, int(tema_id))
+    conn.commit()
+  _invalidar_caches_lectura()
 
 
 @st.cache_data(ttl=15, show_spinner=False)
