@@ -4,6 +4,7 @@ import random
 import streamlit as st
 from src.config import PENALIZACION_DEFAULT
 from src.database import (
+    actualizar_pregunta,
     actualizar_respuesta_pregunta,
     actualizar_tema,
     agregar_documentos_a_tema,
@@ -1034,6 +1035,157 @@ with tab_temas:
                     st.success("Tema eliminado.")
                     st.rerun()
         st.markdown("</div>", unsafe_allow_html=True)
+
+    st.markdown('<div class="panel-card">', unsafe_allow_html=True)
+    st.markdown("#### Visor y editor del banco de preguntas")
+    if not temas:
+        st.info("Sube un tema y genera o importa preguntas para gestionarlas aquí.")
+    else:
+        opciones_filtro_tema = ["Todos los temas"] + list(mapa_temas.keys())
+        col_f1, col_f2, col_f3 = st.columns([1.6, 1.2, 1.6])
+
+        with col_f1:
+            filtro_tema_lbl = st.selectbox(
+                "Tema", opciones_filtro_tema, key="visor_filtro_tema"
+            )
+        with col_f2:
+            filtro_estado = st.selectbox(
+                "Estado",
+                ["Todas", "Con fallos", "Sin fallos", "Nunca acertadas"],
+                key="visor_filtro_estado",
+            )
+        with col_f3:
+            texto_buscar = st.text_input(
+                "Buscar en enunciado u opciones",
+                placeholder="Ej. plazo, recurso, órgano...",
+                key="visor_buscar_texto",
+            )
+
+        ids_consulta = (
+            [t["id"] for t in temas]
+            if filtro_tema_lbl == "Todos los temas"
+            else [mapa_temas[filtro_tema_lbl]["id"]]
+        )
+        preguntas_banco = listar_preguntas_temas(ids_consulta, solo_falladas=False)
+
+        if filtro_estado == "Con fallos":
+            preguntas_banco = [
+                p for p in preguntas_banco if int(p.get("veces_fallada", 0)) > 0
+            ]
+        elif filtro_estado == "Sin fallos":
+            preguntas_banco = [
+                p for p in preguntas_banco if int(p.get("veces_fallada", 0)) == 0
+            ]
+        elif filtro_estado == "Nunca acertadas":
+            preguntas_banco = [
+                p for p in preguntas_banco if int(p.get("veces_acertada", 0)) == 0
+            ]
+
+        busq = (texto_buscar or "").strip().lower()
+        if busq:
+            preguntas_banco = [
+                p
+                for p in preguntas_banco
+                if busq
+                in " ".join(
+                    [
+                        str(p.get("enunciado", "")),
+                        str(p.get("opcion_a", "")),
+                        str(p.get("opcion_b", "")),
+                        str(p.get("opcion_c", "")),
+                        str(p.get("opcion_d", "")),
+                        str(p.get("explicacion", "")),
+                    ]
+                ).lower()
+            ]
+
+        st.caption(f"Mostrando {len(preguntas_banco)} pregunta(s) del banco.")
+
+        for p in preguntas_banco[:30]:
+            pid = int(p["id"])
+            ac_p = int(p.get("veces_acertada", 0))
+            fa_p = int(p.get("veces_fallada", 0))
+            resumen_p = (
+                f"T{p.get('numero_tema', '')} · [{p.get('respuesta_correcta', 'A')}] "
+                f"{p.get('enunciado', '')[:95]} ({ac_p}✓ / {fa_p}✗)"
+            )
+            with st.expander(resumen_p, expanded=False):
+                with st.form(f"form_editar_preg_{pid}"):
+                    ed_enun = st.text_area(
+                        "Enunciado",
+                        value=str(p.get("enunciado", "")),
+                        key=f"ed_enun_{pid}",
+                    )
+                    c_op1, c_op2 = st.columns(2)
+                    with c_op1:
+                        ed_a = st.text_input(
+                            "Opción A",
+                            value=str(p.get("opcion_a", "")),
+                            key=f"ed_a_{pid}",
+                        )
+                        ed_c = st.text_input(
+                            "Opción C",
+                            value=str(p.get("opcion_c", "")),
+                            key=f"ed_c_{pid}",
+                        )
+                    with c_op2:
+                        ed_b = st.text_input(
+                            "Opción B",
+                            value=str(p.get("opcion_b", "")),
+                            key=f"ed_b_{pid}",
+                        )
+                        ed_d = st.text_input(
+                            "Opción D",
+                            value=str(p.get("opcion_d", "")),
+                            key=f"ed_d_{pid}",
+                        )
+
+                    clave_actual = str(p.get("respuesta_correcta", "A")).upper().strip()
+                    idx_clave = (
+                        ["A", "B", "C", "D"].index(clave_actual)
+                        if clave_actual in ["A", "B", "C", "D"]
+                        else 0
+                    )
+                    ed_clave = st.selectbox(
+                        "Respuesta correcta",
+                        ["A", "B", "C", "D"],
+                        index=idx_clave,
+                        key=f"ed_clave_{pid}",
+                    )
+                    ed_exp = st.text_area(
+                        "Explicación",
+                        value=str(p.get("explicacion", "")),
+                        key=f"ed_exp_{pid}",
+                    )
+                    guardar_p = st.form_submit_button("💾 Guardar cambios")
+
+                if guardar_p:
+                    actualizar_pregunta(
+                        pregunta_id=pid,
+                        enunciado=ed_enun,
+                        opcion_a=ed_a,
+                        opcion_b=ed_b,
+                        opcion_c=ed_c,
+                        opcion_d=ed_d,
+                        respuesta_correcta=ed_clave,
+                        explicacion=ed_exp,
+                    )
+                    st.success("Pregunta actualizada en el banco.")
+                    st.rerun()
+
+                if st.button(
+                    "🗑️ Eliminar pregunta del banco",
+                    key=f"visor_del_preg_{pid}",
+                ):
+                    eliminar_pregunta(pid)
+                    st.toast("Pregunta eliminada del banco.")
+                    st.rerun()
+
+        if len(preguntas_banco) > 30:
+            st.caption(
+                "Se muestran las primeras 30 coincidencias; afina el tema o el buscador para ver el resto."
+            )
+    st.markdown("</div>", unsafe_allow_html=True)
 
 # ---------------------------------------------------------------------------
 # PESTAÑA 3: PORCENTAJES E HISTORIAL
