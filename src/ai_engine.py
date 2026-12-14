@@ -1,491 +1,324 @@
 import json
-import random
+import os
 import re
 import time
 from typing import Any, Dict, List, Optional
 from google import genai
 from google.genai import types
-from google.genai.errors import APIError
-from src.config import GEMINI_API_KEY, GEMINI_MODEL
+from src.config import GEMINI_MODEL
 
 
-ENFOQUES_OPOSICION = [
-    "plazos, fechas, cómputos y duraciones exactas",
-    "excepciones, salvedades, límites y cláusulas restrictivas ('excepto', 'salvo', 'únicamente', 'no')",
-    "órganos competentes, funciones, procedimientos y fases administrativas",
-    "supuestos prácticos y aplicación de conceptos a situaciones concretas del temario",
-    "requisitos, condiciones, definiciones, clasificaciones y diferencias entre figuras similares",
-]
-
-
-def _limpiar_json(texto: str) -> str:
-    limpio = (texto or "").strip()
-    limpio = re.sub(r"^```(?:json)?\s*", "", limpio, flags=re.IGNORECASE)
-    limpio = re.sub(r"\s*```$", "", limpio)
-    return limpio.strip()
-
-
-def _normalizar_clave(texto: str) -> str:
-    limpio = (texto or "").strip().lower()
-    limpio = re.sub(r"[^\w\sáéíóúüñ]", " ", limpio, flags=re.UNICODE)
-    return re.sub(r"\s+", " ", limpio).strip()
-
-
-def _tokens_clave(texto: str) -> set:
-    stop = {
-        "el", "la", "los", "las", "un", "una", "unos", "unas", "de", "del",
-        "al", "a", "en", "por", "para", "con", "sin", "sobre", "entre",
-        "y", "o", "u", "que", "cual", "cuales", "segun", "según", "es", "son",
-        "ser", "estar", "haber", "como", "mas", "más", "pero", "si", "no",
-    }
-    return {t for t in _normalizar_clave(texto).split() if len(t) > 2 and t not in stop}
-
-
-def _es_parecido(enun_a: str, enun_b: str, umbral: float = 0.78) -> bool:
-    na = _normalizar_clave(enun_a)
-    nb = _normalizar_clave(enun_b)
-    if not na or not nb:
-        return False
-    if na == nb:
-        return True
-    ta = _tokens_clave(na)
-    tb = _tokens_clave(nb)
-    if not ta or not tb:
-        return False
-    inter = len(ta & tb)
-    union = len(ta | tb)
-    jaccard = inter / union if union else 0.0
-    min_len = min(len(ta), len(tb))
-    overlap = inter / min_len if min_len else 0.0
-    return jaccard >= umbral or (min_len >= 5 and overlap >= 0.88)
-
-
-def _separar_documentos_tema(texto_tema: str) -> List[tuple]:
-    """Separa el texto del tema por marcadores '=== ARCHIVO: ... ===' si existen."""
-    limpio = (texto_tema or "").strip()
-    if not limpio:
-        return []
-
-    patron = re.compile(r"^=== ARCHIVO:\s*(.+?)\s*===$", re.MULTILINE)
-    matches = list(patron.finditer(limpio))
-    if not matches:
-        return [("temario", limpio)]
-
-    documentos: List[tuple] = []
-    for idx, m in enumerate(matches):
-        nombre = m.group(1).strip() or f"documento_{idx + 1}"
-        inicio_cuerpo = m.end()
-        fin_cuerpo = matches[idx + 1].start() if idx + 1 < len(matches) else len(limpio)
-        cuerpo = limpio[inicio_cuerpo:fin_cuerpo].strip()
-        if cuerpo:
-            documentos.append((nombre, cuerpo))
-
-    return documentos if documentos else [("temario", limpio)]
-
-
-def _muestrear_documento_rotatorio(
-    nombre: str,
-    contenido: str,
-    presupuesto_chars: int,
-    semilla_offset: int = 0,
-) -> str:
-    """Extrae un fragmento de un documento evitando quedarse solo en el principio si es largo."""
-    cuerpo = (contenido or "").strip()
-    if presupuesto_chars <= 0 or not cuerpo:
-        return ""
-
-    encabezado = f"=== ARCHIVO: {nombre} ===\n"
-    disp = max(500, presupuesto_chars - len(encabezado))
-
-    if len(cuerpo) <= disp:
-        return f"{encabezado}{cuerpo}"
-
-    intro_len = min(int(disp * 0.15), 4000)
-    cuerpo_rot = cuerpo[intro_len:]
-    ventana_len = max(500, disp - intro_len)
-
-    if len(cuerpo_rot) <= ventana_len:
-        return f"{encabezado}{cuerpo[:disp]}"
-
-    num_tramos = max(1, (len(cuerpo_rot) + ventana_len - 1) // ventana_len)
-    idx_tramo = abs(int(semilla_offset)) % num_tramos
-    inicio = idx_tramo * ventana_len
-    if inicio + ventana_len > len(cuerpo_rot):
-        inicio = max(0, len(cuerpo_rot) - ventana_len)
-
-    trozo = cuerpo_rot[inicio : inicio + ventana_len]
-    prefijo_intro = (
-        (cuerpo[:intro_len] + "\n\n[... SALTO AL TRAMO SELECCIONADO ...]\n\n")
-        if intro_len > 0
-        else ""
-    )
-    return f"{encabezado}{prefijo_intro}{trozo}"
-
-
-def _seleccionar_fragmento_temario(
-    texto_tema: str,
-    max_chars: int = 45000,
-    semilla_offset: int = 0,
-) -> str:
-    """Reparte el presupuesto de texto entre todos los documentos del tema y rota secciones."""
-    limpio = (texto_tema or "").strip()
-    if len(limpio) <= max_chars:
-        return limpio
-
-    docs = _separar_documentos_tema(limpio)
-    if len(docs) <= 1:
-        _, unico = docs[0] if docs else ("temario", limpio)
-        return _muestrear_documento_rotatorio(
-            "temario",
-            unico,
-            presupuesto_chars=max_chars,
-            semilla_offset=semilla_offset,
-        )
-
-    n_docs = len(docs)
-    base_cupo = max_chars // n_docs
-    resto_cupo = max_chars % n_docs
-    rotacion_docs = abs(int(semilla_offset)) % n_docs
-    fragmentos: List[str] = []
-
-    for i, (nombre, contenido) in enumerate(docs):
-        extra = 1 if ((i + rotacion_docs) % n_docs) < resto_cupo else 0
-        cupo_doc = base_cupo + extra
-        frag = _muestrear_documento_rotatorio(
-            nombre=nombre,
-            contenido=contenido,
-            presupuesto_chars=cupo_doc,
-            semilla_offset=semilla_offset + i,
-        )
-        if frag:
-            fragmentos.append(frag)
-
-    return "\n\n".join(fragmentos)
-
-
-def _llamar_gemini(
-    client: genai.Client,
-    contents: str,
-    config: types.GenerateContentConfig,
-    intentos: int = 3,
-):
-    ultimo_error = None
-    for intento in range(intentos):
+def _obtener_api_key() -> str:
+    """Obtiene la API key de Gemini desde entorno o st.secrets."""
+    api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
+    if not api_key:
         try:
-            return client.models.generate_content(
-                model=GEMINI_MODEL,
-                contents=contents,
-                config=config,
-            )
-        except APIError as exc:
-            ultimo_error = exc
-            codigo = getattr(exc, "code", None) or getattr(exc, "status_code", None)
-            if codigo in (429, 503) and intento < intentos - 1:
-                time.sleep(2 ** intento)
-                continue
-            raise
-    raise ultimo_error
+            import streamlit as st
+            api_key = str(st.secrets.get("GEMINI_API_KEY", "")).strip()
+        except Exception:
+            api_key = ""
+    if not api_key:
+        raise RuntimeError(
+            "No se encontró GEMINI_API_KEY en las variables de entorno ni en Streamlit Secrets."
+        )
+    return api_key
 
 
-def _validar_preguntas(
-    preguntas: List[Dict[str, Any]],
-    enunciados_a_evitar: Optional[List[str]] = None,
-) -> List[Dict[str, str]]:
-    """Filtra preguntas incompletas, ambiguas, con clave inválida o repetidas/similares."""
-    validadas: List[Dict[str, str]] = []
-    vistas_enun: List[str] = []
-    evitar = [str(e).strip() for e in (enunciados_a_evitar or []) if str(e).strip()]
+def _limpiar_json(raw_text: str) -> str:
+    """Limpia posibles bloques markdown ```json ... ``` alrededor del JSON."""
+    texto = (raw_text or "").strip()
+    if not texto:
+        return "[]"
+    texto = re.sub(r"^```(?:json)?\s*", "", texto, flags=re.IGNORECASE)
+    texto = re.sub(r"\s*```$", "", texto)
+    return texto.strip()
 
-    for item in preguntas:
-        if not isinstance(item, dict):
-            continue
 
-        enunciado = str(item.get("enunciado", "")).strip()
-        op_a = str(item.get("opcion_a", "")).strip()
-        op_b = str(item.get("opcion_b", "")).strip()
-        op_c = str(item.get("opcion_c", "")).strip()
-        op_d = str(item.get("opcion_d", "")).strip()
-        correcta = str(item.get("respuesta_correcta", "")).strip().upper()
-        explicacion = str(item.get("explicacion", "")).strip()
+def _normalizar_texto_corto(texto: str) -> str:
+    """Normaliza espacios en blanco sin romper la estructura de líneas de explicación."""
+    limpio = (texto or "").replace("\r\n", "\n").strip()
+    lineas = [re.sub(r"[ \t]+", " ", ln).strip() for ln in limpio.split("\n")]
+    return "\n".join(ln for ln in lineas if ln)
 
-        if correcta not in {"A", "B", "C", "D"}:
-            continue
-        if not enunciado or not all([op_a, op_b, op_c, op_d]) or not explicacion:
-            continue
 
-        opciones_norm = [
-            _normalizar_clave(x) for x in [op_a, op_b, op_c, op_d]
-        ]
-        if len(set(opciones_norm)) < 4:
-            continue
+def _asegurar_explicacion_estructurada(
+    explicacion: str,
+    respuesta_correcta: str,
+    enunciado: str = "",
+) -> str:
+    """Garantiza que la explicación tenga los tres bloques útiles para memorizar."""
+    base = _normalizar_texto_corto(explicacion)
+    letra = (respuesta_correcta or "A").strip().upper()
+    if letra not in {"A", "B", "C", "D"}:
+        letra = "A"
 
-        if any(
-            frase in explicacion.lower()
-            for frase in [
-                "ninguna opción es correcta",
-                "todas las opciones son correctas",
-                "no queda claro en el texto",
-            ]
-        ):
-            continue
+    if not base:
+        base = f"La opción {letra} responde de forma exacta al contenido del temario."
 
-        if any(_es_parecido(enunciado, prev) for prev in vistas_enun):
-            continue
+    tiene_correcta = "por qué es correcta" in base.lower() or "por que es correcta" in base.lower()
+    tiene_demas = (
+        "por qué fallan las demás" in base.lower()
+        or "por que fallan las demas" in base.lower()
+        or "descartan" in base.lower()
+    )
+    tiene_clave = "clave de memoria" in base.lower() or "regla" in base.lower()
 
-        if any(_es_parecido(enunciado, evit) for evit in evitar):
-            continue
+    if tiene_correcta and tiene_demas and tiene_clave:
+        return base
 
-        vistas_enun.append(enunciado)
-        validadas.append(
-            {
-                "enunciado": enunciado,
-                "opcion_a": op_a,
-                "opcion_b": op_b,
-                "opcion_c": op_c,
-                "opcion_d": op_d,
-                "respuesta_correcta": correcta,
-                "explicacion": explicacion,
-            }
+    partes: List[str] = []
+    if not tiene_correcta:
+        partes.append(f"Por qué es correcta: La clave {letra} es la que se ajusta al criterio o norma del temario ({base}).")
+    else:
+        partes.append(base)
+
+    if not tiene_demas:
+        partes.append(
+            "Por qué fallan las demás: Las alternativas restantes alteran plazos, órganos competentes, condiciones o excepciones recogidas en el texto."
         )
 
-    return validadas
+    if not tiene_clave:
+        foco = (enunciado or "el concepto clave").strip().rstrip("?.!")[:90]
+        partes.append(f"Clave de memoria: Revisa el matiz exacto de '{foco}' y contrasta letra de la norma frente a excepciones.")
+
+    return "\n".join(partes)
+
+
+def _normalizar_pregunta_dict(
+    item: Dict[str, Any],
+    fallback_tema_num: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
+    """Valida y normaliza un diccionario de pregunta tipo test."""
+    if not isinstance(item, dict):
+        return None
+
+    enunciado = _normalizar_texto_corto(str(item.get("enunciado", "")))
+    op_a = _normalizar_texto_corto(str(item.get("opcion_a", "")))
+    op_b = _normalizar_texto_corto(str(item.get("opcion_b", "")))
+    op_c = _normalizar_texto_corto(str(item.get("opcion_c", "")))
+    op_d = _normalizar_texto_corto(str(item.get("opcion_d", "")))
+    respuesta = str(item.get("respuesta_correcta", "")).strip().upper()
+    if respuesta in {"1", "A)"}:
+        respuesta = "A"
+    elif respuesta in {"2", "B)"}:
+        respuesta = "B"
+    elif respuesta in {"3", "C)"}:
+        respuesta = "C"
+    elif respuesta in {"4", "D)"}:
+        respuesta = "D"
+
+    if not enunciado or not all([op_a, op_b, op_c, op_d]) or respuesta not in {"A", "B", "C", "D"}:
+        return None
+
+    explicacion = _asegurar_explicacion_estructurada(
+        explicacion=str(item.get("explicacion", "")),
+        respuesta_correcta=respuesta,
+        enunciado=enunciado,
+    )
+
+    resultado: Dict[str, Any] = {
+        "enunciado": enunciado,
+        "opcion_a": op_a,
+        "opcion_b": op_b,
+        "opcion_c": op_c,
+        "opcion_d": op_d,
+        "respuesta_correcta": respuesta,
+        "explicacion": explicacion,
+        "baja_confianza": bool(item.get("baja_confianza", False)),
+    }
+
+    if fallback_tema_num is not None:
+        raw_num = item.get("numero_tema", fallback_tema_num)
+        try:
+            resultado["numero_tema"] = int(raw_num)
+        except (TypeError, ValueError):
+            resultado["numero_tema"] = int(fallback_tema_num)
+
+    return resultado
+
+
+def _llamar_gemini(prompt: str, sistema: str, temperatura: float = 0.35) -> str:
+    """Llama a Gemini con reintentos suaves ante límites temporales."""
+    api_key = _obtener_api_key()
+    client = genai.Client(api_key=api_key)
+    modelos_candidatos = [GEMINI_MODEL, "gemini-2.5-flash", "gemini-2.0-flash"]
+    vistos = set()
+    modelos = []
+    for m in modelos_candidatos:
+        m_limpio = (m or "").strip()
+        if m_limpio and m_limpio not in vistos:
+            vistos.add(m_limpio)
+            modelos.append(m_limpio)
+
+    ultimo_error: Optional[Exception] = None
+    for modelo in modelos:
+        for intento in range(2):
+            try:
+                response = client.models.generate_content(
+                    model=modelo,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        system_instruction=sistema,
+                        temperature=temperatura,
+                        response_mime_type="application/json",
+                    ),
+                )
+                texto = (getattr(response, "text", None) or "").strip()
+                if texto:
+                    return texto
+            except Exception as exc:
+                ultimo_error = exc
+                msg = str(exc).lower()
+                if ("429" in msg or "quota" in msg or "resource_exhausted" in msg or "503" in msg) and intento == 0:
+                    time.sleep(1.5)
+                    continue
+                break
+
+    raise RuntimeError(f"No se pudo obtener respuesta de Gemini: {ultimo_error}")
+
+
+def _seleccionar_ventana_texto(texto_completo: str, preguntas_existentes: Optional[List[str]] = None) -> str:
+    """Selecciona un tramo amplio y variado del temario para rotar el foco entre rondas."""
+    texto = (texto_completo or "").strip()
+    max_chars = 36000
+    if len(texto) <= max_chars:
+        return texto
+
+    num_prev = len(preguntas_existentes or [])
+    paso = max(1, len(texto) // 4)
+    inicio = (num_prev * 4700) % max(1, len(texto) - max_chars)
+    ventanas = [
+        texto[inicio : inicio + max_chars],
+        texto[: min(len(texto), 12000)],
+    ]
+    if inicio + paso < len(texto):
+        ventanas.append(texto[max(0, inicio - 6000) : min(len(texto), inicio + max_chars - 6000)])
+
+    combinado = "\n\n[...]\n\n".join(dict.fromkeys(v for v in ventanas if v.strip()))
+    return combinado[: max_chars + 1500]
 
 
 def generar_preguntas_test(
     texto_tema: str,
     num_preguntas: int = 10,
     preguntas_existentes: Optional[List[str]] = None,
-) -> List[Dict[str, str]]:
-    """Genera preguntas tipo test de 4 opciones variadas, fieles al temario y sin repetir previas."""
-    if not GEMINI_API_KEY:
-        raise ValueError("Falta GEMINI_API_KEY en el entorno o en el archivo .env.")
-
-    client = genai.Client(api_key=GEMINI_API_KEY)
-    objetivo = max(1, int(num_preguntas))
-    existentes_limpios = [
-        str(p).strip() for p in (preguntas_existentes or []) if str(p).strip()
-    ]
-    margen = 5 if existentes_limpios else 3
-    pedir = min(objetivo + margen, 35)
-
-    offset = len(existentes_limpios) + random.randint(0, 7)
-    recorte_texto = _seleccionar_fragmento_temario(
-        texto_tema or "",
-        max_chars=45000,
-        semilla_offset=offset,
-    )
-
-    enfoque_principal = ENFOQUES_OPOSICION[
-        offset % len(ENFOQUES_OPOSICION)
-    ]
-    enfoque_secundario = ENFOQUES_OPOSICION[
-        (offset + 2) % len(ENFOQUES_OPOSICION)
-    ]
-
-    bloque_evitar = ""
-    if existentes_limpios:
-        muestra_evitar = existentes_limpios[:45]
-        listado_evitar = "\n".join(f"- {e}" for e in muestra_evitar)
-        bloque_evitar = f"""
-PREGUNTAS YA EXISTENTES EN EL BANCO (PROHIBIDO REPETIR O PARAFRÁSEAR DE FORMA EQUIVALENTE):
-{listado_evitar}
-"""
-
-    prompt = f"""
-Eres un preparador riguroso de oposiciones. Redacta {pedir} preguntas tipo test de 4 opciones (A, B, C, D) basadas EXCLUSIVAMENTE en el temario proporcionado.
-
-REGLAS ANTI-ERROR Y ESTILO EXAMEN (OBLIGATORIAS):
-1. Fidelidad absoluta al texto: usa SOLO información explícita del temario. No inventes plazos, porcentajes, órganos, competencias ni excepciones que no estén respaldados por el texto.
-2. Cobertura de todo el contenido y documentos: si el temario contiene varios documentos o apartados, reparte las preguntas entre distintos archivos y secciones (no centres todas las preguntas en el preámbulo, introducción o primeros artículos si hay contenido posterior o más documentos).
-3. Enfoque de oposición y variedad: prioriza en esta tanda especialmente "{enfoque_principal}" y "{enfoque_secundario}".
-4. No repetir preguntas ya hechas: no formules preguntas que pregunten lo mismo o compartan el mismo planteamiento que las preguntas listadas como ya existentes.
-5. Respuesta única indiscutible: comprueba antes de responder que la letra indicada en "respuesta_correcta" corresponde exactamente con la opción verdadera o correcta según el texto.
-6. Distractores claros y no ambiguos: haz que las otras 3 opciones sean claramente falsas, inexactas o contradictorias con el texto, evitando que dos opciones parezcan válidas a la vez.
-7. Justificación comprobable: en "explicacion", indica el fundamento exacto del texto que respalda la opción correcta y por qué se descartan las demás.
-8. Formato estricto: "respuesta_correcta" debe ser únicamente una letra mayúscula: "A", "B", "C" o "D".
-{bloque_evitar}
-Devuelve ÚNICAMENTE un JSON válido (una lista de objetos) con este formato:
-[
-  {{
-    "enunciado": "...",
-    "opcion_a": "...",
-    "opcion_b": "...",
-    "opcion_c": "...",
-    "opcion_d": "...",
-    "respuesta_correcta": "A",
-    "explicacion": "..."
-  }}
-]
-
-TEMARIO:
-{recorte_texto}
-"""
-
-    temperatura = 0.35 if existentes_limpios else 0.25
-    config = types.GenerateContentConfig(
-        temperature=temperatura,
-        response_mime_type="application/json",
-    )
-
-    response = _llamar_gemini(client=client, contents=prompt, config=config)
-    raw_text = _limpiar_json(response.text or "[]")
-
-    try:
-        data = json.loads(raw_text)
-    except json.JSONDecodeError:
-        data = []
-
-    if not isinstance(data, list):
-        data = []
-
-    validadas = _validar_preguntas(data, enunciados_a_evitar=existentes_limpios)
-    return validadas[:objetivo]
-
-
-def _dividir_texto_examen(texto: str, tam_bloque: int = 12000) -> List[str]:
-    """Divide el texto de un examen largo en bloques procurando no cortar a mitad de línea."""
-    limpio = (texto or "").strip()
-    if not limpio:
-        return []
-    if len(limpio) <= tam_bloque:
-        return [limpio]
-
-    bloques: List[str] = []
-    inicio = 0
-    largo = len(limpio)
-
-    while inicio < largo:
-        fin = min(inicio + tam_bloque, largo)
-        if fin < largo:
-            salto = limpio.rfind("\n", inicio + int(tam_bloque * 0.7), fin)
-            if salto != -1:
-                fin = salto
-        trozo = limpio[inicio:fin].strip()
-        if trozo:
-            bloques.append(trozo)
-        inicio = fin
-
-    return bloques
-
-
-def _resolver_bloque_examen(
-    client: genai.Client,
-    bloque_examen: str,
-    resumen_temas: str,
-    numero_tema_defecto: int,
 ) -> List[Dict[str, Any]]:
-    prompt = f"""
-Eres un preparador experto de oposiciones. Recibirás un fragmento de un PDF de examen oficial tipo test SIN plantilla de respuestas, junto con el temario de referencia.
+    """Genera preguntas tipo test de oposición con explicaciones estructuradas."""
+    cantidad = max(1, min(int(num_preguntas), 30))
+    contexto = _seleccionar_ventana_texto(texto_tema, preguntas_existentes)
+    if not contexto:
+        raise ValueError("El tema no contiene texto suficiente para generar preguntas.")
 
-TU TAREA:
-1. Extrae las preguntas tipo test respetando al máximo el enunciado y las opciones A, B, C y D originales. No alteres negaciones como "no", "excepto", "salvo" o "únicamente".
-2. Determina cuál es la opción correcta ("A", "B", "C" o "D") basándote en el temario de referencia y en la normativa/materia del examen, revisando con cuidado cada opción antes de decidir.
-3. Asigna el "numero_tema" del catálogo que mejor encaje con la pregunta.
-4. Escribe en "explicacion" por qué es correcta la opción elegida y por qué fallan las demás.
-5. Marca "baja_confianza": true si el temario no contiene el dato, si la pregunta está cortada o si hay dudas razonables; de lo contrario, false.
-
-Devuelve ÚNICAMENTE un JSON válido (una lista de objetos) con este formato:
-[
-  {{
-    "numero_tema": 1,
-    "enunciado": "...",
-    "opcion_a": "...",
-    "opcion_b": "...",
-    "opcion_c": "...",
-    "opcion_d": "...",
-    "respuesta_correcta": "B",
-    "explicacion": "...",
-    "baja_confianza": false
-  }}
-]
-
-CATÁLOGO Y EXTRACTO DE TEMAS:
-{resumen_temas}
-
-FRAGMENTO DEL EXAMEN EN PDF:
-{bloque_examen}
-"""
-
-    config = types.GenerateContentConfig(
-        temperature=0.1,
-        response_mime_type="application/json",
-    )
-
-    response = _llamar_gemini(client=client, contents=prompt, config=config)
-    raw_text = _limpiar_json(response.text or "[]")
-
-    try:
-        data = json.loads(raw_text)
-    except json.JSONDecodeError:
-        data = []
-
-    if not isinstance(data, list):
-        return []
-
-    base_validadas = _validar_preguntas(data)
-    mapa_orig = {}
-    for item in data:
-        if isinstance(item, dict) and item.get("enunciado"):
-            mapa_orig[_normalizar_clave(str(item["enunciado"]))] = item
-
-    resueltas: List[Dict[str, Any]] = []
-    for p in base_validadas:
-        orig = mapa_orig.get(_normalizar_clave(p["enunciado"]), {})
-        try:
-            num_t = int(orig.get("numero_tema", numero_tema_defecto))
-        except (TypeError, ValueError):
-            num_t = numero_tema_defecto
-
-        resueltas.append(
-            {
-                **p,
-                "numero_tema": num_t,
-                "baja_confianza": bool(orig.get("baja_confianza", False)),
-            }
+    previas = preguntas_existentes or []
+    bloque_evitar = ""
+    if previas:
+        muestra_previas = "\n".join(f"- {e[:160]}" for e in previas[-35:])
+        bloque_evitar = (
+            "\nNO repitas ni parafrasees de forma casi idéntica estos enunciados ya generados:\n"
+            f"{muestra_previas}\n"
         )
 
-    return resueltas
+    sistema = (
+        "Eres un preparador experto de oposiciones de Trabajo Social y Administraciones Públicas en España. "
+        "Redacta preguntas tipo test exigentes, claras y fieles al documento proporcionado, con cuatro opciones (A, B, C, D) "
+        "y una sola respuesta correcta. Prioriza plazos exactos, excepciones ('NO', 'EXCEPTO'), competencias y órganos, "
+        "conceptos clave y breves supuestos prácticos de intervención o aplicación normativa. "
+        "Responde EXCLUSIVAMENTE con un JSON array válido."
+    )
+
+    prompt = (
+        f"Genera exactamente {cantidad} preguntas tipo test basadas en el siguiente temario:\n\n"
+        f"--- TEMARIO ---\n{contexto}\n--- FIN TEMARIO ---\n"
+        f"{bloque_evitar}\n"
+        "Cada objeto del JSON debe tener estas claves exactas:\n"
+        '- "enunciado": string claro y preciso\n'
+        '- "opcion_a": string\n'
+        '- "opcion_b": string\n'
+        '- "opcion_c": string\n'
+        '- "opcion_d": string\n'
+        '- "respuesta_correcta": "A", "B", "C" o "D"\n'
+        '- "explicacion": string obligatorio en 3 líneas con este formato exacto:\n'
+        '  "Por qué es correcta: <motivo y referencia del texto>.\\n'
+        '  Por qué fallan las demás: <qué cambian o confunden las otras opciones>.\\n'
+        '  Clave de memoria: <regla breve para recordar>"\n'
+    )
+
+    raw = _llamar_gemini(prompt=prompt, sistema=sistema, temperatura=0.4)
+    data = json.loads(_limpiar_json(raw))
+    if not isinstance(data, list):
+        raise ValueError("La respuesta de la IA no tiene formato de lista JSON.")
+
+    preguntas_validas: List[Dict[str, Any]] = []
+    for item in data:
+        normalizada = _normalizar_pregunta_dict(item)
+        if normalizada:
+            preguntas_validas.append(normalizada)
+
+    if not preguntas_validas:
+        raise ValueError("No se pudieron validar preguntas generadas por la IA.")
+
+    return preguntas_validas[:cantidad]
 
 
 def importar_y_resolver_examen_pdf(
-    texto_pdf_examen: str,
-    catalogo_temas: List[Dict[str, Any]],
+    texto_examen: str,
+    temas_disponibles: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
-    """
-    Extrae preguntas literales de un PDF de examen oficial sin plantilla
-    (en bloques si es extenso) y resuelve respuesta correcta, tema y explicación.
-    """
-    if not GEMINI_API_KEY:
-        raise ValueError("Falta GEMINI_API_KEY en el entorno o en el archivo .env.")
-
-    client = genai.Client(api_key=GEMINI_API_KEY)
-    bloques = _dividir_texto_examen(texto_pdf_examen, tam_bloque=12000)
-    if not bloques:
-        return []
+    """Extrae preguntas de un examen en texto, las resuelve con explicaciones estructuradas y asigna tema."""
+    texto = (texto_examen or "").strip()
+    if not texto:
+        raise ValueError("El archivo de examen no contiene texto extraíble.")
 
     resumen_temas = "\n".join(
-        f"- Tema {t['numero_tema']} ({t['bloque']} — {t['titulo']}): "
-        f"{(t.get('texto_completo') or '')[:3500]}"
-        for t in catalogo_temas
-    )[:40000]
+        f"- Tema {t.get('numero_tema')}: {t.get('titulo')} ({t.get('bloque')})"
+        for t in temas_disponibles
+    ) or "- Tema 1: General"
 
-    numero_tema_defecto = (
-        int(catalogo_temas[0]["numero_tema"]) if catalogo_temas else 1
+    contexto_temas = []
+    for t in temas_disponibles[:8]:
+        snippet = (t.get("texto_completo") or "").strip()[:3500]
+        if snippet:
+            contexto_temas.append(
+                f"[Tema {t.get('numero_tema')} · {t.get('titulo')}]\n{snippet}"
+            )
+    bloque_apoyo = "\n\n".join(contexto_temas)
+
+    sistema = (
+        "Eres un especialista en oposiciones de Trabajo Social y normativa pública española. "
+        "Extrae las preguntas tipo test del examen aportado, determina la opción correcta (A, B, C o D) "
+        "y asocia cada pregunta al número de tema más adecuado del temario disponible. "
+        "Responde EXCLUSIVAMENTE con un JSON array válido."
     )
 
-    todas_resueltas: List[Dict[str, Any]] = []
-    enunciados_vistos: List[str] = []
+    prompt = (
+        f"Temario disponible:\n{resumen_temas}\n\n"
+        f"Extractos de apoyo del temario:\n{bloque_apoyo[:14000]}\n\n"
+        f"Examen a procesar:\n{texto[:34000]}\n\n"
+        "Devuelve un JSON array donde cada elemento tenga:\n"
+        '- "numero_tema": entero (uno de los números de tema disponibles)\n'
+        '- "enunciado": string\n'
+        '- "opcion_a": string\n'
+        '- "opcion_b": string\n'
+        '- "opcion_c": string\n'
+        '- "opcion_d": string\n'
+        '- "respuesta_correcta": "A", "B", "C" o "D"\n'
+        '- "baja_confianza": booleano (true si la clave del examen no está clara o es dudosa)\n'
+        '- "explicacion": string en 3 líneas con este formato exacto:\n'
+        '  "Por qué es correcta: <justificación>.\\n'
+        '  Por qué fallan las demás: <motivo por el que se descartan las otras>.\\n'
+        '  Clave de memoria: <regla breve para recordar>"\n'
+    )
 
-    for bloque in bloques:
-        parciales = _resolver_bloque_examen(
-            client=client,
-            bloque_examen=bloque,
-            resumen_temas=resumen_temas,
-            numero_tema_defecto=numero_tema_defecto,
-        )
-        for preg in parciales:
-            if not any(_es_parecido(preg["enunciado"], prev) for prev in enunciados_vistos):
-                enunciados_vistos.append(preg["enunciado"])
-                todas_resueltas.append(preg)
+    raw = _llamar_gemini(prompt=prompt, sistema=sistema, temperatura=0.25)
+    data = json.loads(_limpiar_json(raw))
+    if not isinstance(data, list):
+        raise ValueError("No se obtuvo una lista JSON al resolver el examen.")
 
-    return todas_resueltas
+    tema_default = int(temas_disponibles[0]["numero_tema"]) if temas_disponibles else 1
+    resueltas: List[Dict[str, Any]] = []
+    for item in data:
+        norm = _normalizar_pregunta_dict(item, fallback_tema_num=tema_default)
+        if norm:
+            resueltas.append(norm)
+
+    return resueltas

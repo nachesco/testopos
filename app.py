@@ -28,7 +28,7 @@ from src.ai_engine import (
     generar_preguntas_test,
     importar_y_resolver_examen_pdf,
 )
-from src.spaced_rep import calcular_nota_test
+from src.spaced_rep import calcular_nota_test, seleccionar_preguntas_inteligente
 
 
 st.set_page_config(
@@ -319,6 +319,29 @@ def _exigir_acceso() -> None:
     st.stop()
 
 
+def _formatear_explicacion_markdown(texto_exp: str) -> str:
+    """Formatea las líneas de explicación para que se lean con claridad en Markdown."""
+    limpio = (texto_exp or "").strip()
+    if not limpio:
+        return "Sin explicación detallada registrada."
+    lineas = [ln.strip() for ln in limpio.split("\n") if ln.strip()]
+    formateadas = []
+    for ln in lineas:
+        for prefijo in (
+            "Por qué es correcta:",
+            "Por que es correcta:",
+            "Por qué fallan las demás:",
+            "Por que fallan las demas:",
+            "Clave de memoria:",
+        ):
+            if ln.lower().startswith(prefijo.lower()):
+                cuerpo = ln[len(prefijo):].strip()
+                ln = f"**{prefijo}** {cuerpo}" if cuerpo else f"**{prefijo}**"
+                break
+        formateadas.append(ln)
+    return "\n\n".join(formateadas)
+
+
 _exigir_acceso()
 if not st.session_state.get("db_inicializada"):
     init_db()
@@ -338,7 +361,7 @@ st.markdown(
         <div>
             <span class="app-brand-badge">Modo Autoescuela · Oposiciones</span>
             <h1 class="app-title">TestOpos</h1>
-            <p class="app-subtitle">Exámenes tipo test por tema, combinados y globales con porcentajes y corrección al instante.</p>
+            <p class="app-subtitle">Exámenes tipo test por tema, combinados y globales con selección inteligente y explicación razonada.</p>
         </div>
         <div style="text-align:right; color:#e2e8f0;">
             <div style="font-size:0.78rem; color:#94a3b8; text-transform:uppercase; font-weight:700;">Dominio global</div>
@@ -479,15 +502,19 @@ with tab_exam:
                             )
                             tipo_ronda = "Generar nuevas con IA"
                         else:
-                            preguntas_examen = random.sample(
-                                candidatas, k=min(int(num_preguntas), len(candidatas))
+                            preguntas_examen = seleccionar_preguntas_inteligente(
+                                candidatas,
+                                k=int(num_preguntas),
+                                priorizar_falladas=True,
                             )
 
                     if tipo_ronda == "Banco guardado":
                         candidatas = listar_preguntas_temas(ids_sel, solo_falladas=False)
                         if len(candidatas) >= int(num_preguntas):
-                            preguntas_examen = random.sample(
-                                candidatas, k=int(num_preguntas)
+                            preguntas_examen = seleccionar_preguntas_inteligente(
+                                candidatas,
+                                k=int(num_preguntas),
+                                priorizar_falladas=False,
                             )
                         else:
                             st.info(
@@ -603,14 +630,14 @@ with tab_exam:
 
                 if correccion_inmediata and eleccion is not None:
                     correcta_q = p["respuesta_correcta"].upper().strip()
+                    exp_fmt = _formatear_explicacion_markdown(p.get("explicacion", ""))
                     if eleccion == correcta_q:
-                        st.success(
-                            f"¡Correcto! ({correcta_q}) · {p['explicacion']}"
-                        )
+                        st.success(f"¡Correcto! Clave **{correcta_q}**")
                     else:
                         st.error(
-                            f"Incorrecto. La correcta es **{correcta_q}** · {p['explicacion']}"
+                            f"Incorrecto. La respuesta correcta es **{correcta_q}**"
                         )
+                    st.markdown(exp_fmt)
 
             st.write("")
             if st.button(
@@ -740,7 +767,7 @@ with tab_exam:
                     st.warning(
                         f"{cab}\n\nEn blanco · Correcta: **{item['correcta']}**"
                     )
-                st.caption(f"💡 {item['explicacion']}")
+                st.markdown(_formatear_explicacion_markdown(item["explicacion"]))
 
                 if item.get("pregunta_id"):
                     c_fix1, c_fix2, c_fix3 = st.columns([1.2, 1.2, 3.6])
@@ -920,7 +947,7 @@ with tab_temas:
                 st.markdown(
                     f"**{idx}. {q['enunciado']}** → Respuesta: **{q['respuesta_correcta']}** (Tema {q['numero_tema']}{alerta})"
                 )
-                st.caption(q["explicacion"])
+                st.markdown(_formatear_explicacion_markdown(q.get("explicacion", "")))
         st.markdown("</div>", unsafe_allow_html=True)
 
     with col_der:
