@@ -2,10 +2,26 @@ import json
 import os
 import re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from google import genai
 from google.genai import types
+from pydantic import BaseModel, Field
 from src.config import GEMINI_MODEL
+
+
+class PreguntaTestSchema(BaseModel):
+    enunciado: str = Field(..., min_length=5)
+    opcion_a: str = Field(..., min_length=1)
+    opcion_b: str = Field(..., min_length=1)
+    opcion_c: str = Field(..., min_length=1)
+    opcion_d: str = Field(..., min_length=1)
+    respuesta_correcta: Literal["A", "B", "C", "D"]
+    explicacion: str = Field(..., min_length=10)
+
+
+class PreguntaImportadaSchema(PreguntaTestSchema):
+    numero_tema: int = Field(default=1, ge=1)
+    baja_confianza: bool = Field(default=False)
 
 
 def _obtener_api_key() -> str:
@@ -25,13 +41,38 @@ def _obtener_api_key() -> str:
 
 
 def _limpiar_json(raw_text: str) -> str:
-    """Limpia posibles bloques markdown ```json ... ``` alrededor del JSON."""
+    """Limpia posibles bloques markdown ```json ... ``` o texto extra alrededor del JSON."""
     texto = (raw_text or "").strip()
     if not texto:
         return "[]"
     texto = re.sub(r"^```(?:json)?\s*", "", texto, flags=re.IGNORECASE)
-    texto = re.sub(r"\s*```$", "", texto)
-    return texto.strip()
+    texto = re.sub(r"\s*```$", "", texto).strip()
+
+    if not (texto.startswith("[") or texto.startswith("{")):
+        inicio_arr = texto.find("[")
+        inicio_obj = texto.find("{")
+        candidatos = [i for i in (inicio_arr, inicio_obj) if i != -1]
+        if candidatos:
+            inicio = min(candidatos)
+            fin = max(texto.rfind("]"), texto.rfind("}"))
+            if fin > inicio:
+                texto = texto[inicio : fin + 1].strip()
+    return texto
+
+
+def _extraer_items_json(raw_text: str) -> List[Dict[str, Any]]:
+    """Parsea la respuesta de Gemini (JSON array, objeto contenedor o parsed SDK)."""
+    limpio = _limpiar_json(raw_text)
+    cargado = json.loads(limpio)
+    if isinstance(cargado, list):
+        return [x for x in cargado if isinstance(x, dict)]
+    if isinstance(cargado, dict):
+        for clave in ("preguntas", "items", "data", "resultados"):
+            val = cargado.get(clave)
+            if isinstance(val, list):
+                return [x for x in val if isinstance(x, dict)]
+        return [cargado]
+    raise ValueError("La respuesta JSON no tiene una estructura válida de preguntas.")
 
 
 def _normalizar_texto_corto(texto: str) -> str:
@@ -88,57 +129,63 @@ def _normalizar_pregunta_dict(
     item: Dict[str, Any],
     fallback_tema_num: Optional[int] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Valida y normaliza un diccionario de pregunta tipo test."""
+    """Valida con Pydantic y normaliza un diccionario de pregunta tipo test."""
     if not isinstance(item, dict):
         return None
 
-    enunciado = _normalizar_texto_corto(str(item.get("enunciado", "")))
-    op_a = _normalizar_texto_corto(str(item.get("opcion_a", "")))
-    op_b = _normalizar_texto_corto(str(item.get("opcion_b", "")))
-    op_c = _normalizar_texto_corto(str(item.get("opcion_c", "")))
-    op_d = _normalizar_texto_corto(str(item.get("opcion_d", "")))
     respuesta = str(item.get("respuesta_correcta", "")).strip().upper()
-    if respuesta in {"1", "A)"}:
-        respuesta = "A"
-    elif respuesta in {"2", "B)"}:
-        respuesta = "B"
-    elif respuesta in {"3", "C)"}:
-        respuesta = "C"
-    elif respuesta in {"4", "D)"}:
-        respuesta = "D"
+    mapa_resp = {"1": "A", "A)": "A", "2": "B", "B)": "B", "3": "C", "C)": "C", "4": "D", "D)": "D"}
+    respuesta = mapa_resp.get(respuesta, respuesta)
 
-    if not enunciado or not all([op_a, op_b, op_c, op_d]) or respuesta not in {"A", "B", "C", "D"}:
-        return None
-
-    explicacion = _asegurar_explicacion_estructurada(
+    explicacion_base = _asegurar_explicacion_estructurada(
         explicacion=str(item.get("explicacion", "")),
-        respuesta_correcta=respuesta,
-        enunciado=enunciado,
+        respuesta_correcta=respuesta if respuesta in {"A", "B", "C", "D"} else "A",
+        enunciado=str(item.get("enunciado", "")),
     )
 
-    resultado: Dict[str, Any] = {
-        "enunciado": enunciado,
-        "opcion_a": op_a,
-        "opcion_b": op_b,
-        "opcion_c": op_c,
-        "opcion_d": op_d,
-        "respuesta_correcta": respuesta,
-        "explicacion": explicacion,
-        "baja_confianza": bool(item.get("baja_confianza", False)),
-    }
+    try:
+        if fallback_tema_num is not None:
+            raw_num = item.get("numero_tema", fallback_tema_num)
+            try:
+                num_tema = int(raw_num)
+            except (TypeError, ValueError):
+                num_tema = int(fallback_tema_num)
+            modelo = PreguntaImportadaSchema(
+                enunciado=_normalizar_texto_corto(str(item.get("enunciado", ""))),
+                opcion_a=_normalizar_texto_corto(str(item.get("opcion_a", ""))),
+                opcion_b=_normalizar_texto_corto(str(item.get("opcion_b", ""))),
+                opcion_c=_normalizar_texto_corto(str(item.get("opcion_c", ""))),
+                opcion_d=_normalizar_texto_corto(str(item.get("opcion_d", ""))),
+                respuesta_correcta=respuesta,
+                explicacion=explicacion_base,
+                numero_tema=max(1, num_tema),
+                baja_confianza=bool(item.get("baja_confianza", False)),
+            )
+            return modelo.model_dump()
 
-    if fallback_tema_num is not None:
-        raw_num = item.get("numero_tema", fallback_tema_num)
-        try:
-            resultado["numero_tema"] = int(raw_num)
-        except (TypeError, ValueError):
-            resultado["numero_tema"] = int(fallback_tema_num)
+        modelo_simple = PreguntaTestSchema(
+            enunciado=_normalizar_texto_corto(str(item.get("enunciado", ""))),
+            opcion_a=_normalizar_texto_corto(str(item.get("opcion_a", ""))),
+            opcion_b=_normalizar_texto_corto(str(item.get("opcion_b", ""))),
+            opcion_c=_normalizar_texto_corto(str(item.get("opcion_c", ""))),
+            opcion_d=_normalizar_texto_corto(str(item.get("opcion_d", ""))),
+            respuesta_correcta=respuesta,
+            explicacion=explicacion_base,
+        )
+        salida = modelo_simple.model_dump()
+        salida["baja_confianza"] = False
+        return salida
+    except Exception:
+        return None
 
-    return resultado
 
-
-def _llamar_gemini(prompt: str, sistema: str, temperatura: float = 0.35) -> str:
-    """Llama a Gemini con reintentos suaves ante límites temporales."""
+def _llamar_gemini_estructurado(
+    prompt: str,
+    sistema: str,
+    response_schema: Any,
+    temperatura: float = 0.35,
+) -> str:
+    """Llama a Gemini aplicando response_schema con reintentos suaves."""
     api_key = _obtener_api_key()
     client = genai.Client(api_key=api_key)
     modelos_candidatos = [GEMINI_MODEL, "gemini-2.5-flash", "gemini-2.0-flash"]
@@ -154,15 +201,30 @@ def _llamar_gemini(prompt: str, sistema: str, temperatura: float = 0.35) -> str:
     for modelo in modelos:
         for intento in range(2):
             try:
+                config = types.GenerateContentConfig(
+                    system_instruction=sistema,
+                    temperature=temperatura,
+                    response_mime_type="application/json",
+                    response_schema=response_schema,
+                )
                 response = client.models.generate_content(
                     model=modelo,
                     contents=prompt,
-                    config=types.GenerateContentConfig(
-                        system_instruction=sistema,
-                        temperature=temperatura,
-                        response_mime_type="application/json",
-                    ),
+                    config=config,
                 )
+                if getattr(response, "parsed", None) is not None:
+                    parsed_obj = response.parsed
+                    if isinstance(parsed_obj, list):
+                        return json.dumps(
+                            [
+                                p.model_dump() if hasattr(p, "model_dump") else p
+                                for p in parsed_obj
+                            ],
+                            ensure_ascii=False,
+                        )
+                    if hasattr(parsed_obj, "model_dump"):
+                        return json.dumps(parsed_obj.model_dump(), ensure_ascii=False)
+
                 texto = (getattr(response, "text", None) or "").strip()
                 if texto:
                     return texto
@@ -174,7 +236,7 @@ def _llamar_gemini(prompt: str, sistema: str, temperatura: float = 0.35) -> str:
                     continue
                 break
 
-    raise RuntimeError(f"No se pudo obtener respuesta de Gemini: {ultimo_error}")
+    raise RuntimeError(f"No se pudo obtener respuesta estructurada de Gemini: {ultimo_error}")
 
 
 def _seleccionar_ventana_texto(texto_completo: str, preguntas_existentes: Optional[List[str]] = None) -> str:
@@ -203,7 +265,7 @@ def generar_preguntas_test(
     num_preguntas: int = 10,
     preguntas_existentes: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
-    """Genera preguntas tipo test de oposición con explicaciones estructuradas."""
+    """Genera preguntas tipo test de oposición con response_schema Pydantic y explicaciones estructuradas."""
     cantidad = max(1, min(int(num_preguntas), 30))
     contexto = _seleccionar_ventana_texto(texto_tema, preguntas_existentes)
     if not contexto:
@@ -222,34 +284,29 @@ def generar_preguntas_test(
         "Eres un preparador experto de oposiciones de Trabajo Social y Administraciones Públicas en España. "
         "Redacta preguntas tipo test exigentes, claras y fieles al documento proporcionado, con cuatro opciones (A, B, C, D) "
         "y una sola respuesta correcta. Prioriza plazos exactos, excepciones ('NO', 'EXCEPTO'), competencias y órganos, "
-        "conceptos clave y breves supuestos prácticos de intervención o aplicación normativa. "
-        "Responde EXCLUSIVAMENTE con un JSON array válido."
+        "conceptos clave y breves supuestos prácticos de intervención o aplicación normativa."
     )
 
     prompt = (
         f"Genera exactamente {cantidad} preguntas tipo test basadas en el siguiente temario:\n\n"
         f"--- TEMARIO ---\n{contexto}\n--- FIN TEMARIO ---\n"
         f"{bloque_evitar}\n"
-        "Cada objeto del JSON debe tener estas claves exactas:\n"
-        '- "enunciado": string claro y preciso\n'
-        '- "opcion_a": string\n'
-        '- "opcion_b": string\n'
-        '- "opcion_c": string\n'
-        '- "opcion_d": string\n'
-        '- "respuesta_correcta": "A", "B", "C" o "D"\n'
-        '- "explicacion": string obligatorio en 3 líneas con este formato exacto:\n'
-        '  "Por qué es correcta: <motivo y referencia del texto>.\\n'
-        '  Por qué fallan las demás: <qué cambian o confunden las otras opciones>.\\n'
-        '  Clave de memoria: <regla breve para recordar>"\n'
+        "Para cada pregunta, rellena 'explicacion' en 3 líneas con este formato:\n"
+        "Por qué es correcta: <motivo y referencia del texto>.\n"
+        "Por qué fallan las demás: <qué cambian o confunden las otras opciones>.\n"
+        "Clave de memoria: <regla breve para recordar>"
     )
 
-    raw = _llamar_gemini(prompt=prompt, sistema=sistema, temperatura=0.4)
-    data = json.loads(_limpiar_json(raw))
-    if not isinstance(data, list):
-        raise ValueError("La respuesta de la IA no tiene formato de lista JSON.")
+    raw = _llamar_gemini_estructurado(
+        prompt=prompt,
+        sistema=sistema,
+        response_schema=list[PreguntaTestSchema],
+        temperatura=0.4,
+    )
+    items = _extraer_items_json(raw)
 
     preguntas_validas: List[Dict[str, Any]] = []
-    for item in data:
+    for item in items:
         normalizada = _normalizar_pregunta_dict(item)
         if normalizada:
             preguntas_validas.append(normalizada)
@@ -264,7 +321,7 @@ def importar_y_resolver_examen_pdf(
     texto_examen: str,
     temas_disponibles: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
-    """Extrae preguntas de un examen en texto, las resuelve con explicaciones estructuradas y asigna tema."""
+    """Extrae preguntas de un examen en texto, las resuelve con response_schema Pydantic y asigna tema."""
     texto = (texto_examen or "").strip()
     if not texto:
         raise ValueError("El archivo de examen no contiene texto extraíble.")
@@ -286,37 +343,31 @@ def importar_y_resolver_examen_pdf(
     sistema = (
         "Eres un especialista en oposiciones de Trabajo Social y normativa pública española. "
         "Extrae las preguntas tipo test del examen aportado, determina la opción correcta (A, B, C o D) "
-        "y asocia cada pregunta al número de tema más adecuado del temario disponible. "
-        "Responde EXCLUSIVAMENTE con un JSON array válido."
+        "y asocia cada pregunta al número de tema más adecuado del temario disponible."
     )
 
     prompt = (
         f"Temario disponible:\n{resumen_temas}\n\n"
         f"Extractos de apoyo del temario:\n{bloque_apoyo[:14000]}\n\n"
         f"Examen a procesar:\n{texto[:34000]}\n\n"
-        "Devuelve un JSON array donde cada elemento tenga:\n"
-        '- "numero_tema": entero (uno de los números de tema disponibles)\n'
-        '- "enunciado": string\n'
-        '- "opcion_a": string\n'
-        '- "opcion_b": string\n'
-        '- "opcion_c": string\n'
-        '- "opcion_d": string\n'
-        '- "respuesta_correcta": "A", "B", "C" o "D"\n'
-        '- "baja_confianza": booleano (true si la clave del examen no está clara o es dudosa)\n'
-        '- "explicacion": string en 3 líneas con este formato exacto:\n'
-        '  "Por qué es correcta: <justificación>.\\n'
-        '  Por qué fallan las demás: <motivo por el que se descartan las otras>.\\n'
-        '  Clave de memoria: <regla breve para recordar>"\n'
+        "Asigna 'numero_tema' al tema más adecuado, marca 'baja_confianza' si la clave es dudosa "
+        "y redacta 'explicacion' en 3 líneas:\n"
+        "Por qué es correcta: <justificación>.\n"
+        "Por qué fallan las demás: <motivo por el que se descartan las otras>.\n"
+        "Clave de memoria: <regla breve para recordar>"
     )
 
-    raw = _llamar_gemini(prompt=prompt, sistema=sistema, temperatura=0.25)
-    data = json.loads(_limpiar_json(raw))
-    if not isinstance(data, list):
-        raise ValueError("No se obtuvo una lista JSON al resolver el examen.")
+    raw = _llamar_gemini_estructurado(
+        prompt=prompt,
+        sistema=sistema,
+        response_schema=list[PreguntaImportadaSchema],
+        temperatura=0.25,
+    )
+    items = _extraer_items_json(raw)
 
     tema_default = int(temas_disponibles[0]["numero_tema"]) if temas_disponibles else 1
     resueltas: List[Dict[str, Any]] = []
-    for item in data:
+    for item in items:
         norm = _normalizar_pregunta_dict(item, fallback_tema_num=tema_default)
         if norm:
             resueltas.append(norm)
