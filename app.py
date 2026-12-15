@@ -169,6 +169,10 @@ st.markdown(
             margin-bottom: 0.25rem;
             box-shadow: 0 4px 14px rgba(15, 23, 42, 0.04);
         }
+        .q-card-duda {
+            border-left: 5px solid #f59e0b;
+            background: #fffdf7;
+        }
         .q-badge {
             display: inline-block;
             background: #eff6ff;
@@ -178,6 +182,18 @@ st.markdown(
             font-weight: 700;
             padding: 0.2rem 0.65rem;
             border-radius: 999px;
+            margin-bottom: 0.55rem;
+        }
+        .q-badge-duda {
+            display: inline-block;
+            background: #fef3c7;
+            color: #92400e;
+            border: 1px solid #fde68a;
+            font-size: 0.74rem;
+            font-weight: 700;
+            padding: 0.2rem 0.65rem;
+            border-radius: 999px;
+            margin-left: 0.45rem;
             margin-bottom: 0.55rem;
         }
         .q-text {
@@ -361,7 +377,7 @@ st.markdown(
         <div>
             <span class="app-brand-badge">Modo Autoescuela · Oposiciones</span>
             <h1 class="app-title">TestOpos</h1>
-            <p class="app-subtitle">Exámenes tipo test por tema, combinados y globales con selección inteligente y explicación razonada.</p>
+            <p class="app-subtitle">Exámenes tipo test por tema, combinados y globales con selección inteligente, marca de duda y explicación razonada.</p>
         </div>
         <div style="text-align:right; color:#e2e8f0;">
             <div style="font-size:0.78rem; color:#94a3b8; text-transform:uppercase; font-weight:700;">Dominio global</div>
@@ -597,16 +613,27 @@ with tab_exam:
             st.caption(st.session_state.get("examen_temas_label", ""))
 
             respuestas = {}
+            marcas_duda = {}
             for idx, p in enumerate(preguntas_activas):
+                duda_key = f"ex{num_ex}_duda{idx}"
+                duda_activa = bool(
+                    st.session_state.get(duda_key, p.get("_era_duda", False))
+                )
                 etiqueta_t = (
                     f"TEMA {p.get('numero_tema', '')} · {p.get('titulo_tema', '')}"
                     if p.get("titulo_tema")
                     else "EXAMEN"
                 )
+                card_cls = "q-card q-card-duda" if duda_activa else "q-card"
+                badge_duda_html = (
+                    "<span class='q-badge-duda'>❓ Marcada como duda</span>"
+                    if duda_activa
+                    else ""
+                )
                 st.markdown(
                     f"""
-                    <div class="q-card">
-                        <span class="q-badge">{etiqueta_t}</span>
+                    <div class="{card_cls}">
+                        <span class="q-badge">{etiqueta_t}</span>{badge_duda_html}
                         <p class="q-text">{idx + 1}. {p['enunciado']}</p>
                     </div>
                     """,
@@ -628,6 +655,12 @@ with tab_exam:
                 )
                 respuestas[idx] = eleccion
 
+                marcas_duda[idx] = st.checkbox(
+                    "❓ Marcar como duda para repasar",
+                    value=bool(p.get("_era_duda", False)),
+                    key=duda_key,
+                )
+
                 if correccion_inmediata and eleccion is not None:
                     correcta_q = p["respuesta_correcta"].upper().strip()
                     exp_fmt = _formatear_explicacion_markdown(p.get("explicacion", ""))
@@ -639,6 +672,12 @@ with tab_exam:
                         )
                     st.markdown(exp_fmt)
 
+            total_dudas_activas = sum(1 for v in marcas_duda.values() if v)
+            if total_dudas_activas > 0:
+                st.info(
+                    f"❓ Tienes **{total_dudas_activas}** pregunta(s) marcada(s) como duda para repasar al entregar."
+                )
+
             st.write("")
             if st.button(
                 "✅ Entregar examen y ver corrección",
@@ -648,18 +687,22 @@ with tab_exam:
                 aciertos = 0
                 fallos = 0
                 blancos = 0
+                dudas_total = 0
                 correcciones = []
                 preguntas_a_reintentar = []
+                vistos_reintento = set()
 
                 for idx, p in enumerate(preguntas_activas):
                     elegida = respuestas.get(idx)
                     correcta = p["respuesta_correcta"].upper().strip()
                     preg_id = p.get("id")
+                    es_duda = bool(marcas_duda.get(idx, False))
+                    if es_duda:
+                        dudas_total += 1
 
                     if elegida is None:
                         blancos += 1
                         estado_res = "blanco"
-                        preguntas_a_reintentar.append(p)
                     elif elegida == correcta:
                         aciertos += 1
                         estado_res = "acierto"
@@ -668,9 +711,16 @@ with tab_exam:
                     else:
                         fallos += 1
                         estado_res = "fallo"
-                        preguntas_a_reintentar.append(p)
                         if preg_id:
                             registrar_resultado_pregunta(preg_id, acertada=False)
+
+                    if estado_res in {"fallo", "blanco"} or es_duda:
+                        clave_unica = preg_id if preg_id else f"idx_{idx}"
+                        if clave_unica not in vistos_reintento:
+                            vistos_reintento.add(clave_unica)
+                            p_reintento = dict(p)
+                            p_reintento["_era_duda"] = es_duda
+                            preguntas_a_reintentar.append(p_reintento)
 
                     correcciones.append(
                         {
@@ -682,11 +732,14 @@ with tab_exam:
                             "correcta": correcta,
                             "explicacion": p["explicacion"],
                             "estado": estado_res,
+                            "duda": es_duda,
                         }
                     )
 
                 total_p = len(preguntas_activas)
-                pct_acierto_ex = round((aciertos / total_p) * 100.0, 1) if total_p else 0.0
+                pct_acierto_ex = (
+                    round((aciertos / total_p) * 100.0, 1) if total_p else 0.0
+                )
                 nota_ex = calcular_nota_test(
                     aciertos=aciertos,
                     fallos=fallos,
@@ -712,6 +765,7 @@ with tab_exam:
                     "aciertos": aciertos,
                     "fallos": fallos,
                     "blancos": blancos,
+                    "dudas": dudas_total,
                     "correcciones": correcciones,
                     "reintentar": preguntas_a_reintentar,
                 }
@@ -726,23 +780,24 @@ with tab_exam:
             st.markdown("---")
             st.markdown("### 🏆 Corrección del Examen")
 
-            r1, r2, r3, r4, r5 = st.columns(5)
+            r1, r2, r3, r4, r5, r6 = st.columns(6)
             r1.metric("Nota final", f"{res['nota']} / 10")
             r2.metric("% Acierto", f"{res['pct_acierto']}%")
             r3.metric("Aciertos", res["aciertos"])
             r4.metric("Fallos", res["fallos"])
             r5.metric("En blanco", res["blancos"])
+            r6.metric("❓ Dudas", res.get("dudas", 0))
 
             if res.get("reintentar"):
                 st.write("")
                 if st.button(
-                    f"🔁 Rehacer solo las falladas / en blanco ({len(res['reintentar'])})",
+                    f"🔁 Rehacer falladas, en blanco y dudas ({len(res['reintentar'])})",
                     use_container_width=True,
                 ):
                     reintento_copia = [dict(x) for x in res["reintentar"]]
                     random.shuffle(reintento_copia)
                     st.session_state["examen_preguntas"] = reintento_copia
-                    st.session_state["examen_modo"] = "Repaso de falladas"
+                    st.session_state["examen_modo"] = "Repaso (falladas / blancas / dudas)"
                     st.session_state["examen_corregido"] = False
                     st.session_state["examen_resultado"] = None
                     st.session_state["examen_num"] = (
@@ -755,6 +810,8 @@ with tab_exam:
                 cab = f"**{item['num']}. {item['enunciado']}**"
                 if item["tema"]:
                     cab += f" · *{item['tema']}*"
+                if item.get("duda"):
+                    cab += " · `❓ Marcada como duda`"
                 if item["estado"] == "acierto":
                     st.success(
                         f"{cab}\n\nTu respuesta: **{item['elegida']}** · Correcta: **{item['correcta']}**"
