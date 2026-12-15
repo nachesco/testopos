@@ -265,7 +265,7 @@ def generar_preguntas_test(
     num_preguntas: int = 10,
     preguntas_existentes: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
-    """Genera preguntas tipo test de oposición con response_schema Pydantic y explicaciones estructuradas."""
+    """Genera preguntas tipo test realistas al estilo de oposiciones oficiales de Trabajo Social."""
     cantidad = max(1, min(int(num_preguntas), 30))
     contexto = _seleccionar_ventana_texto(texto_tema, preguntas_existentes)
     if not contexto:
@@ -281,27 +281,38 @@ def generar_preguntas_test(
         )
 
     sistema = (
-        "Eres un preparador experto de oposiciones de Trabajo Social y Administraciones Públicas en España. "
-        "Redacta preguntas tipo test exigentes, claras y fieles al documento proporcionado, con cuatro opciones (A, B, C, D) "
-        "y una sola respuesta correcta. Prioriza plazos exactos, excepciones ('NO', 'EXCEPTO'), competencias y órganos, "
-        "conceptos clave y breves supuestos prácticos de intervención o aplicación normativa."
+        "Eres un preparador experto de oposiciones oficiales de Trabajo Social en España "
+        "(administración local, autonómica, sanitaria y servicios sociales). "
+        "Redacta preguntas tipo test de dificultad realista de tribunal, precisas, técnicas y fieles al temario, "
+        "con cuatro opciones (A, B, C, D) y una única respuesta correcta. "
+        "Combina preguntas normativas y procedimentales (plazos exactos, cómputo, órganos competentes, "
+        "excepciones con 'NO' o 'EXCEPTO') con metodología e intervención profesional del Trabajo Social "
+        "(valoración, diagnóstico social, plan de intervención, coordinación, derivación, informes y ética profesional) "
+        "y breves supuestos prácticos situados en el contexto del documento. "
+        "Mantén las cuatro opciones equilibradas en extensión y estilo, sin pistas obvias ni 'todas son correctas' salvo que proceda."
     )
 
     prompt = (
-        f"Genera exactamente {cantidad} preguntas tipo test basadas en el siguiente temario:\n\n"
+        f"Genera exactamente {cantidad} preguntas tipo test al estilo de exámenes oficiales de Trabajo Social "
+        "basadas exclusivamente en el siguiente temario:\n\n"
         f"--- TEMARIO ---\n{contexto}\n--- FIN TEMARIO ---\n"
         f"{bloque_evitar}\n"
-        "Para cada pregunta, rellena 'explicacion' en 3 líneas con este formato:\n"
-        "Por qué es correcta: <motivo y referencia del texto>.\n"
-        "Por qué fallan las demás: <qué cambian o confunden las otras opciones>.\n"
-        "Clave de memoria: <regla breve para recordar>"
+        "Criterios de calidad para cada pregunta:\n"
+        "- Alterna entre: (1) norma, plazos, órganos o excepciones; (2) metodología/intervención de Trabajo Social; "
+        "y (3) microcasos prácticos breves de aplicación profesional o normativa.\n"
+        "- Haz que las opciones A, B, C y D sean creíbles y similares en longitud y tono; construye los distractores "
+        "modificando plazos, órganos, requisitos, fases de intervención o introduciendo excepciones.\n"
+        "- Rellena 'explicacion' en 3 líneas con este formato exacto:\n"
+        "Por qué es correcta: <motivo y referencia del texto o criterio técnico>.\n"
+        "Por qué fallan las demás: <qué error concreto cometen o alteran las otras tres opciones>.\n"
+        "Clave de memoria: <regla breve o contraste rápido para fijar en examen>"
     )
 
     raw = _llamar_gemini_estructurado(
         prompt=prompt,
         sistema=sistema,
         response_schema=list[PreguntaTestSchema],
-        temperatura=0.4,
+        temperatura=0.42,
     )
     items = _extraer_items_json(raw)
 
