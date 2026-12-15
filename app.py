@@ -27,6 +27,7 @@ from src.pdf_parser import extraer_texto_documento
 from src.ai_engine import (
     generar_preguntas_test,
     importar_y_resolver_examen_pdf,
+    refinar_pregunta_con_ia,
 )
 from src.spaced_rep import calcular_nota_test, seleccionar_preguntas_inteligente
 
@@ -44,7 +45,7 @@ st.set_page_config(
 st.markdown(
     """
     <style>
-        @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
+        @import url('[https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap](https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap)');
 
         html, body, [class*="css"] {
             font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
@@ -1257,13 +1258,52 @@ with tab_temas:
                     st.success("Pregunta actualizada en el banco.")
                     st.rerun()
 
-                if st.button(
-                    "🗑️ Eliminar pregunta del banco",
-                    key=f"visor_del_preg_{pid}",
-                ):
-                    eliminar_pregunta(pid)
-                    st.toast("Pregunta eliminada del banco.")
-                    st.rerun()
+                c_ref1, c_ref2, c_ref3 = st.columns([2.2, 1.5, 1.3])
+                with c_ref1:
+                    enfoque_ia = st.selectbox(
+                        "Enfoque de mejora con IA",
+                        [
+                            "Pulir estilo examen oficial y opciones",
+                            "Recalcular y detallar explicación en 3 líneas",
+                            "Aumentar exigencia con matiz de plazos/órganos/excepciones",
+                        ],
+                        key=f"enfoque_ia_{pid}",
+                        label_visibility="collapsed",
+                    )
+                with c_ref2:
+                    if st.button("✨ Refinar con IA", key=f"btn_refinar_ia_{pid}"):
+                        try:
+                            tema_obj = next(
+                                (t for t in temas if int(t["id"]) == int(p.get("tema_id", 0))),
+                                None,
+                            )
+                            ctx_tema = tema_obj.get("texto_completo", "") if tema_obj else ""
+                            with st.spinner("Refinando pregunta y explicación..."):
+                                mejorada = refinar_pregunta_con_ia(
+                                    p, contexto_tema=ctx_tema, enfoque=enfoque_ia
+                                )
+                            actualizar_pregunta(
+                                pregunta_id=pid,
+                                enunciado=mejorada["enunciado"],
+                                opcion_a=mejorada["opcion_a"],
+                                opcion_b=mejorada["opcion_b"],
+                                opcion_c=mejorada["opcion_c"],
+                                opcion_d=mejorada["opcion_d"],
+                                respuesta_correcta=mejorada["respuesta_correcta"],
+                                explicacion=mejorada["explicacion"],
+                            )
+                            st.success("Pregunta refinada y guardada en el banco.")
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(f"No se pudo refinar la pregunta: {exc}")
+                with c_ref3:
+                    if st.button(
+                        "🗑️ Eliminar",
+                        key=f"visor_del_preg_{pid}",
+                    ):
+                        eliminar_pregunta(pid)
+                        st.toast("Pregunta eliminada del banco.")
+                        st.rerun()
 
         if len(preguntas_banco) > 30:
             st.caption(
