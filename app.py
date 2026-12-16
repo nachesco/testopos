@@ -45,7 +45,7 @@ st.set_page_config(
 st.markdown(
     """
     <style>
-        @import url('[https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap](https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap)');
+        @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
 
         html, body, [class*="css"] {
             font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
@@ -357,6 +357,52 @@ def _formatear_explicacion_markdown(texto_exp: str) -> str:
                 break
         formateadas.append(ln)
     return "\n\n".join(formateadas)
+
+
+def _construir_resumen_bloques(detalle_temas, temas_lista):
+    """Agrupa dominio medio, acierto y fallos por bloque temático."""
+    mapa_bloque = {
+        int(t["id"]): (str(t.get("bloque") or "General").strip() or "General")
+        for t in temas_lista
+    }
+    agrupado = {}
+    for d in detalle_temas:
+        tid = int(d["id"])
+        blk = mapa_bloque.get(tid, "General")
+        entry = agrupado.setdefault(
+            blk,
+            {
+                "bloque": blk,
+                "num_temas": 0,
+                "suma_dominio": 0.0,
+                "aciertos": 0,
+                "fallos": 0,
+                "banco_preguntas": 0,
+            },
+        )
+        entry["num_temas"] += 1
+        entry["suma_dominio"] += float(d.get("pct_dominio", 0.0))
+        entry["aciertos"] += int(d.get("aciertos", 0))
+        entry["fallos"] += int(d.get("fallos", 0))
+        entry["banco_preguntas"] += int(d.get("banco_preguntas", 0))
+
+    filas = []
+    for blk, e in agrupado.items():
+        n_t = max(1, e["num_temas"])
+        tot_resp = e["aciertos"] + e["fallos"]
+        filas.append(
+            {
+                "bloque": blk,
+                "temas": e["num_temas"],
+                "pct_dominio": round(e["suma_dominio"] / n_t, 1),
+                "pct_acierto": round((e["aciertos"] / tot_resp) * 100.0, 1) if tot_resp else 0.0,
+                "aciertos": e["aciertos"],
+                "fallos": e["fallos"],
+                "banco_preguntas": e["banco_preguntas"],
+            }
+        )
+    filas.sort(key=lambda x: (x["pct_dominio"], -x["fallos"], x["bloque"]))
+    return filas
 
 
 _exigir_acceso()
@@ -1315,6 +1361,57 @@ with tab_temas:
 # PESTAÑA 3: PORCENTAJES E HISTORIAL
 # ---------------------------------------------------------------------------
 with tab_stats:
+    st.markdown("### Resumen por bloque (prioridad de repaso)")
+    if not stats["detalle_temas"]:
+        st.info("Sube temas y haz exámenes para ver el resumen por bloque.")
+    else:
+        resumen_bloques = _construir_resumen_bloques(stats["detalle_temas"], temas)
+        for b in resumen_bloques:
+            pct_b = b["pct_dominio"]
+            if pct_b >= 70:
+                pill_cls_b = "pill-ok"
+                pill_txt_b = f"Sólido · {pct_b}%"
+            elif pct_b >= 40:
+                pill_cls_b = "pill-mid"
+                pill_txt_b = f"En progreso · {pct_b}%"
+            else:
+                pill_cls_b = "pill-low"
+                pill_txt_b = f"A reforzar · {pct_b}%"
+
+            st.markdown('<div class="tema-row">', unsafe_allow_html=True)
+            cb1, cb2, cb3 = st.columns([3.2, 2.2, 1.2])
+            with cb1:
+                st.markdown(
+                    f"**{b['bloque']}** ({b['temas']} tema(s)) &nbsp; "
+                    f"<span class='{pill_cls_b}'>{pill_txt_b}</span>",
+                    unsafe_allow_html=True,
+                )
+                st.progress(min(max(pct_b / 100.0, 0.0), 1.0))
+            with cb2:
+                st.caption(
+                    f"Acierto: **{b['pct_acierto']}%** · Fallos: **{b['fallos']}** ({b['aciertos']} bien)"
+                )
+            with cb3:
+                st.caption(f"Banco: **{b['banco_preguntas']}** preg.")
+            st.markdown("</div>", unsafe_allow_html=True)
+
+        st.dataframe(
+            [
+                {
+                    "Bloque": b["bloque"],
+                    "Temas": b["temas"],
+                    "% Dominio medio": b["pct_dominio"],
+                    "% Acierto": b["pct_acierto"],
+                    "Fallos": b["fallos"],
+                    "Aciertos": b["aciertos"],
+                    "Banco": b["banco_preguntas"],
+                }
+                for b in resumen_bloques
+            ],
+            use_container_width=True,
+            hide_index=True,
+        )
+
     st.markdown("### Porcentaje de dominio por tema")
     if not stats["detalle_temas"]:
         st.info("Sube temas y haz exámenes para ver los porcentajes por tema.")
