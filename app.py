@@ -4,6 +4,7 @@ import random
 import streamlit as st
 from src.config import PENALIZACION_DEFAULT
 from src.database import (
+    actualizar_nota_pregunta,
     actualizar_pregunta,
     actualizar_respuesta_pregunta,
     actualizar_tema,
@@ -446,7 +447,7 @@ k1, k2, k3, k4, k5 = st.columns(5)
 k1.metric("Temas cargados", stats["total_temas"])
 k2.metric("% Acierto global", f"{stats['pct_global_acierto']}%")
 k3.metric("% Dominio medio", f"{stats['pct_dominio_medio']}%")
-k4.metric("% Temas ≥ 70%", f"{stats['pct_temario_cubierto']}%")
+k4.metric("% Temas mayor o igual a 70%", f"{stats['pct_temario_cubierto']}%")
 k5.metric("Exámenes hechos", stats["total_tests"])
 
 st.progress(
@@ -1182,13 +1183,13 @@ with tab_temas:
         with col_f2:
             filtro_estado = st.selectbox(
                 "Estado",
-                ["Todas", "Con fallos", "Sin fallos", "Nunca acertadas"],
+                ["Todas", "Con fallos", "Sin fallos", "Nunca acertadas", "Con nota"],
                 key="visor_filtro_estado",
             )
         with col_f3:
             texto_buscar = st.text_input(
-                "Buscar en enunciado u opciones",
-                placeholder="Ej. plazo, recurso, órgano...",
+                "Buscar en enunciado, opciones o notas",
+                placeholder="Ej. plazo, recurso, artículo...",
                 key="visor_buscar_texto",
             )
 
@@ -1211,6 +1212,10 @@ with tab_temas:
             preguntas_banco = [
                 p for p in preguntas_banco if int(p.get("veces_acertada", 0)) == 0
             ]
+        elif filtro_estado == "Con nota":
+            preguntas_banco = [
+                p for p in preguntas_banco if str(p.get("nota_personal") or "").strip()
+            ]
 
         busq = (texto_buscar or "").strip().lower()
         if busq:
@@ -1226,6 +1231,7 @@ with tab_temas:
                         str(p.get("opcion_c", "")),
                         str(p.get("opcion_d", "")),
                         str(p.get("explicacion", "")),
+                        str(p.get("nota_personal", "")),
                     ]
                 ).lower()
             ]
@@ -1236,9 +1242,11 @@ with tab_temas:
             pid = int(p["id"])
             ac_p = int(p.get("veces_acertada", 0))
             fa_p = int(p.get("veces_fallada", 0))
+            nota_actual = str(p.get("nota_personal") or "")
+            marca_nota = " · 📝 Nota" if nota_actual.strip() else ""
             resumen_p = (
                 f"T{p.get('numero_tema', '')} · [{p.get('respuesta_correcta', 'A')}] "
-                f"{p.get('enunciado', '')[:95]} ({ac_p}✓ / {fa_p}✗)"
+                f"{p.get('enunciado', '')[:95]} ({ac_p}✓ / {fa_p}✗{marca_nota})"
             )
             with st.expander(resumen_p, expanded=False):
                 with st.form(f"form_editar_preg_{pid}"):
@@ -1288,6 +1296,12 @@ with tab_temas:
                         value=str(p.get("explicacion", "")),
                         key=f"ed_exp_{pid}",
                     )
+                    ed_nota = st.text_area(
+                        "Nota personal (artículo, regla mnemotécnica o criterio)",
+                        value=nota_actual,
+                        placeholder="Ej. Art. 122.1 Ley 39/2015: 1 mes si el acto es expreso.",
+                        key=f"ed_nota_{pid}",
+                    )
                     guardar_p = st.form_submit_button("💾 Guardar cambios")
 
                 if guardar_p:
@@ -1300,8 +1314,10 @@ with tab_temas:
                         opcion_d=ed_d,
                         respuesta_correcta=ed_clave,
                         explicacion=ed_exp,
+                        nota_personal=ed_nota,
                     )
-                    st.success("Pregunta actualizada en el banco.")
+                    actualizar_nota_pregunta(pid, ed_nota)
+                    st.success("Pregunta y nota personal guardadas en el banco.")
                     st.rerun()
 
                 c_ref1, c_ref2, c_ref3 = st.columns([2.2, 1.5, 1.3])
@@ -1337,6 +1353,7 @@ with tab_temas:
                                 opcion_d=mejorada["opcion_d"],
                                 respuesta_correcta=mejorada["respuesta_correcta"],
                                 explicacion=mejorada["explicacion"],
+                                nota_personal=nota_actual,
                             )
                             st.success("Pregunta refinada y guardada en el banco.")
                             st.rerun()
