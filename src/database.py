@@ -157,6 +157,30 @@ def _es_similar(enunciado_a: str, enunciado_b: str, umbral: float = 0.78) -> boo
   return jaccard >= umbral or (min_len >= 5 and overlap >= 0.88)
 
 
+def _asegurar_columnas_preguntas(cursor: _CursorAdapter) -> None:
+  """Añade nota_personal y veces_acertada si faltan en SQLite o PostgreSQL."""
+  if not USE_POSTGRES:
+    cols_preg = {
+        r["name"]
+        for r in cursor.execute("PRAGMA table_info(preguntas);").fetchall()
+    }
+    if "veces_acertada" not in cols_preg:
+      cursor.execute(
+          "ALTER TABLE preguntas ADD COLUMN veces_acertada INTEGER NOT NULL"
+          " DEFAULT 0;"
+      )
+    if "nota_personal" not in cols_preg:
+      cursor.execute(
+          "ALTER TABLE preguntas ADD COLUMN nota_personal TEXT NOT NULL"
+          " DEFAULT '';"
+      )
+  else:
+    cursor.execute(
+        "ALTER TABLE preguntas ADD COLUMN IF NOT EXISTS nota_personal TEXT NOT"
+        " NULL DEFAULT '';"
+    )
+
+
 def init_db() -> None:
   """Crea las tablas principales si todavía no existen."""
   with get_connection() as conn:
@@ -198,6 +222,7 @@ def init_db() -> None:
                 opcion_d TEXT NOT NULL,
                 respuesta_correcta TEXT NOT NULL,
                 explicacion TEXT NOT NULL,
+                nota_personal TEXT NOT NULL DEFAULT '',
                 veces_acertada INTEGER NOT NULL DEFAULT 0,
                 veces_fallada INTEGER NOT NULL DEFAULT 0,
                 FOREIGN KEY (tema_id) REFERENCES temas (id) ON DELETE CASCADE
@@ -218,17 +243,9 @@ def init_db() -> None:
             );
         """)
 
-    if not USE_POSTGRES:
-      cols_preg = {
-          r["name"]
-          for r in cursor.execute("PRAGMA table_info(preguntas);").fetchall()
-      }
-      if "veces_acertada" not in cols_preg:
-        cursor.execute(
-            "ALTER TABLE preguntas ADD COLUMN veces_acertada INTEGER NOT NULL"
-            " DEFAULT 0;"
-        )
+    _asegurar_columnas_preguntas(cursor)
 
+    if not USE_POSTGRES:
       cols_hist = {
           r["name"]
           for r in cursor.execute("PRAGMA table_info(historial_tests);").fetchall()
@@ -437,12 +454,15 @@ def listar_enunciados_tema(tema_id: int, limite: int = 45) -> List[str]:
     return [str(r["enunciado"]).strip() for r in rows if r.get("enunciado")]
 
 
-def guardar_preguntas(tema_id: int, preguntas: List[Dict[str, str]]) -> List[int]:
+def guardar_preguntas(
+    tema_id: int, preguntas: List[Dict[str, Any]]
+) -> List[int]:
   """Guarda preguntas evitando duplicados exactos y muy similares dentro del tema."""
   ids: List[int] = []
   insertadas_nuevas = False
   with get_connection() as conn:
     cursor = conn.cursor()
+    _asegurar_columnas_preguntas(cursor)
     existentes = cursor.execute(
         "SELECT id, enunciado FROM preguntas WHERE tema_id = ?;",
         (tema_id,),
@@ -474,12 +494,14 @@ def guardar_preguntas(tema_id: int, preguntas: List[Dict[str, str]]) -> List[int
         ids.append(duplicado_similar_id)
         continue
 
+      nota_limpia = str(p.get("nota_personal") or "").strip()
       cursor.execute(
           """
                 INSERT INTO preguntas (
                     tema_id, enunciado, opcion_a, opcion_b, opcion_c, opcion_d,
-                    respuesta_correcta, explicacion, veces_acertada, veces_fallada
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0);
+                    respuesta_correcta, explicacion, nota_personal,
+                    veces_acertada, veces_fallada
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0);
                 """,
           (
               tema_id,
@@ -490,6 +512,7 @@ def guardar_preguntas(tema_id: int, preguntas: List[Dict[str, str]]) -> List[int
               p["opcion_d"],
               p["respuesta_correcta"].upper().strip(),
               p["explicacion"],
+              nota_limpia,
           ),
       )
       nuevo_id = int(cursor.lastrowid or 0)
@@ -526,6 +549,22 @@ def actualizar_respuesta_pregunta(pregunta_id: int, nueva_respuesta: str) -> Non
   _invalidar_caches_lectura()
 
 
+def actualizar_nota_pregunta(pregunta_id: int, nota_personal: str) -> None:
+  """Guarda o actualiza la nota personal asociada a una pregunta."""
+  if not pregunta_id:
+    return
+  nota_limpia = (nota_personal or "").strip()
+  with get_connection() as conn:
+    cursor = conn.cursor()
+    _asegurar_columnas_preguntas(cursor)
+    cursor.execute(
+        "UPDATE preguntas SET nota_personal = ? WHERE id = ?;",
+        (nota_limpia, int(pregunta_id)),
+    )
+    conn.commit()
+  _invalidar_caches_lectura()
+
+
 def actualizar_pregunta(
     pregunta_id: int,
     enunciado: str,
@@ -535,6 +574,7 @@ def actualizar_pregunta(
     opcion_d: str,
     respuesta_correcta: str,
     explicacion: str,
+    nota_personal: Optional[str] = None,
 ) -> None:
   """Actualiza todos los campos de una pregunta del banco."""
   letra = (respuesta_correcta or "").strip().upper()
@@ -550,24 +590,47 @@ def actualizar_pregunta(
   if not enun_limpio or not all(ops):
     return
   with get_connection() as conn:
-    conn.execute(
-        """
-            UPDATE preguntas
-            SET enunciado = ?, opcion_a = ?, opcion_b = ?, opcion_c = ?, opcion_d = ?,
-                respuesta_correcta = ?, explicacion = ?
-            WHERE id = ?;
-            """,
-        (
-            enun_limpio,
-            ops[0],
-            ops[1],
-            ops[2],
-            ops[3],
-            letra,
-            (explicacion or "").strip(),
-            int(pregunta_id),
-        ),
-    )
+    cursor = conn.cursor()
+    _asegurar_columnas_preguntas(cursor)
+    if nota_personal is None:
+      cursor.execute(
+          """
+                UPDATE preguntas
+                SET enunciado = ?, opcion_a = ?, opcion_b = ?, opcion_c = ?, opcion_d = ?,
+                    respuesta_correcta = ?, explicacion = ?
+                WHERE id = ?;
+                """,
+          (
+              enun_limpio,
+              ops[0],
+              ops[1],
+              ops[2],
+              ops[3],
+              letra,
+              (explicacion or "").strip(),
+              int(pregunta_id),
+          ),
+      )
+    else:
+      cursor.execute(
+          """
+                UPDATE preguntas
+                SET enunciado = ?, opcion_a = ?, opcion_b = ?, opcion_c = ?, opcion_d = ?,
+                    respuesta_correcta = ?, explicacion = ?, nota_personal = ?
+                WHERE id = ?;
+                """,
+          (
+              enun_limpio,
+              ops[0],
+              ops[1],
+              ops[2],
+              ops[3],
+              letra,
+              (explicacion or "").strip(),
+              nota_personal.strip(),
+              int(pregunta_id),
+          ),
+      )
     conn.commit()
   _invalidar_caches_lectura()
 
@@ -591,7 +654,12 @@ def listar_preguntas_temas(
 
   with get_connection() as conn:
     rows = conn.execute(sql, params).fetchall()
-    return [dict(row) for row in rows]
+    resultado: List[Dict[str, Any]] = []
+    for row in rows:
+      item = dict(row)
+      item["nota_personal"] = item.get("nota_personal") or ""
+      resultado.append(item)
+    return resultado
 
 
 def registrar_resultado_pregunta(pregunta_id: int, acertada: bool) -> None:
